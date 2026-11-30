@@ -22,6 +22,7 @@ from flask import Blueprint, abort, flash, jsonify, redirect, render_template, r
 from flask_login import current_user, login_required
 
 from .asyncssh_engine import extract_variable_names, test_ssh_connection
+from .command_group_transfer import BundleError, export_group, import_group, parse_bundle
 from .extensions import db
 from .feature_access import has_feature_access
 from .models import (
@@ -171,6 +172,7 @@ def dashboard():
         user_can_edit_item=lambda i: user_can_edit_item(current_user, i),
         user_can_delete_item=lambda i: user_can_delete_item(current_user, i),
         user_can_duplicate_item=lambda i: user_can_duplicate_item(current_user, i),
+        import_servers=all_servers if current_user.is_admin else [],
     )
 
 
@@ -911,6 +913,47 @@ def duplicate_group(group_id: int):
     db.session.commit()
     flash(f"Command Group '{group.name}' duplicated.", "success")
     return redirect(url_for("remote_exec.group_edit", group_id=new_group.id))
+
+
+# ─── Import / Export (copy Command Groups between Mizalla instances, Admin only) ─
+
+@bp.get("/groups/<int:group_id>/export")
+@remote_exec_required
+def export_group_json(group_id: int):
+    """Returns a portable JSON bundle of a Command Group and its Command Items."""
+    if not current_user.is_admin:
+        return jsonify(success=False, error="Only Admins can export Command Groups."), 403
+    group = CommandGroup.query.get_or_404(group_id)
+    bundle = export_group(group)
+    return jsonify(success=True, json=json.dumps(bundle, indent=2, ensure_ascii=False), name=group.name)
+
+
+@bp.post("/groups/import")
+@remote_exec_required
+def import_group_json():
+    """Creates a new Command Group on a chosen server from a pasted JSON bundle."""
+    if not current_user.is_admin:
+        return jsonify(success=False, error="Only Admins can import Command Groups."), 403
+
+    server_id = request.form.get("server_id", type=int)
+    server = db.session.get(Server, server_id) if server_id else None
+    try:
+        if server is None:
+            raise BundleError("Please select a valid target server.")
+        bundle = parse_bundle(request.form.get("bundle_json", ""))
+        group, needs_files = import_group(
+            bundle, server=server, name=request.form.get("name", ""), creator=current_user
+        )
+        db.session.commit()
+    except BundleError as exc:
+        db.session.rollback()
+        return jsonify(success=False, error=str(exc)), 400
+
+    msg = f"Command Group '{group.name}' imported with {len(group.items)} Command Item(s)."
+    if needs_files:
+        msg += " Upload items need files re-attached: " + ", ".join(needs_files) + "."
+    flash(msg, "success")
+    return jsonify(success=True, group_id=group.id, needs_files=needs_files)
 
 
 # ─── Command Item CRUD & Modal Save ───────────────────────────────────────────

@@ -1,7 +1,7 @@
 {
-  "tag": "v1.9.0",
+  "tag": "v1.11.0",
   "asset_name": "gowa-ui.html",
-  "sha256": "a076cca6987224c023ac27193d61562361110cf1bec28b8df64d8dea3d631d51",
-  "etag": "W/\"aee5158caf96612b5120fea0e3b960ef466ea2ebcb2926e72a7eb4c3f70b826c\"",
-  "downloaded_at": "2026-11-24T06:19:33.9589496Z"
+  "sha256": "b812975d2e7a6c93354b5647cfb14377d9d92d730043f9c8ddf9aa9297298e08",
+  "etag": "\"6cb2fb289d9785bc571d2a737f54dd0446c4028578e1f2f13b2a50adf45f786c\"",
+  "downloaded_at": "2026-11-30T07:56:58.4317523Z"
 }

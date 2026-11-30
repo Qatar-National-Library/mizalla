@@ -236,11 +236,18 @@
         <p class="eyebrow" style="font-size:0.75rem; color:var(--muted); margin:0;">SEQUENTIAL &amp; PARALLEL</p>
         <h2 style="font-size:1.25rem; margin:0;">Command Groups</h2>
       </div>
+      <div style="display:flex; align-items:center; gap:0.4rem;">
+      {% if current_user.is_admin %}
+      <button type="button" class="button button-quiet button-small" onclick="openImportModal()" title="Import a Command Group from another Mizalla instance (JSON)" style="display:inline-flex; align-items:center; gap:0.3rem;">
+        <i data-lucide="upload" class="icon-green"></i> Import
+      </button>
+      {% endif %}
       {% if can_add_group %}
       <a href="{{ url_for('remote_exec.group_create') }}" class="button button-primary button-small" style="display:inline-flex; align-items:center; gap:0.3rem;">
         <i data-lucide="plus" class="icon-white"></i> New Command Group
       </a>
       {% endif %}
+      </div>
     </div>
 
       <div style="display:flex; flex-direction:column; gap: 0.75rem;">
@@ -286,6 +293,12 @@
                   <i data-lucide="copy" class="icon-green"></i> Duplicate
                 </button>
               </form>
+              {% endif %}
+
+              {% if current_user.is_admin %}
+              <button type="button" class="button button-quiet button-small" onclick="openExportModal({{ grp.id }})" title="Export this Command Group as JSON (to import into another Mizalla instance)" style="display:inline-flex; align-items:center; gap:0.25rem;">
+                <i data-lucide="download" class="icon-green"></i> Export
+              </button>
               {% endif %}
 
               {% if user_can_edit_group(grp) %}
@@ -721,6 +734,153 @@
     </div>
   </div>
 </dialog>
+
+{% if current_user.is_admin %}
+<!-- ─── Export Command Group Modal (Admin only) ──────────────────────────── -->
+<dialog id="export-modal" class="modal-dialog" style="border:none; border-radius:8px; padding:0; max-width:760px; width:92%; box-shadow:0 10px 30px rgba(0,0,0,0.25);">
+  <div style="padding: 1.5rem; background:#fff; border-radius:8px;">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom: 1rem;">
+      <div>
+        <p class="eyebrow" style="margin:0; font-size:0.75rem; color:var(--muted);">EXPORT COMMAND GROUP</p>
+        <h3 id="export-modal-title" style="margin:0.2rem 0 0; font-size:1.3rem;">Export</h3>
+        <p style="margin:0.2rem 0 0; font-size:0.85rem; color:var(--muted);">Copy this JSON and paste it into <strong>Import</strong> on another Mizalla instance.</p>
+      </div>
+      <button type="button" onclick="closeExportModal()" style="background:none; border:none; cursor:pointer; color:var(--green-dark); padding:0;"><i data-lucide="x" class="icon-green"></i></button>
+    </div>
+    <textarea id="export-json" readonly spellcheck="false" rows="22" style="width:100%; box-sizing:border-box; font-family:Consolas, 'Courier New', monospace; font-size:0.8rem; overflow:auto; resize:vertical; white-space:pre; padding:0.6rem; border:1px solid #ddd; border-radius:6px; background:#fafafa;"></textarea>
+    <div id="export-modal-error" style="color:#c62828; font-size:0.85rem; margin-top:0.5rem; display:none;"></div>
+    <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:0.85rem;">
+      <button type="button" class="button button-quiet" onclick="closeExportModal()">Close</button>
+      <button type="button" class="button button-primary" id="export-copy-btn" onclick="copyExportJson()" style="display:inline-flex; align-items:center; gap:0.35rem;"><i data-lucide="clipboard-copy" class="icon-white"></i> <span id="export-copy-text">Copy</span></button>
+    </div>
+  </div>
+</dialog>
+
+<!-- ─── Import Command Group Modal (Admin only) ──────────────────────────── -->
+<dialog id="import-modal" class="modal-dialog" style="border:none; border-radius:8px; padding:0; max-width:760px; width:92%; box-shadow:0 10px 30px rgba(0,0,0,0.25);">
+  <div style="padding: 1.5rem; background:#fff; border-radius:8px;">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom: 1rem;">
+      <div>
+        <p class="eyebrow" style="margin:0; font-size:0.75rem; color:var(--muted);">IMPORT COMMAND GROUP</p>
+        <h3 style="margin:0.2rem 0 0; font-size:1.3rem;">Import from JSON</h3>
+        <p style="margin:0.2rem 0 0; font-size:0.85rem; color:var(--muted);">New Command Items are created. Upload items are imported without files and must be fixed afterwards.</p>
+      </div>
+      <button type="button" onclick="closeImportModal()" style="background:none; border:none; cursor:pointer; color:var(--green-dark); padding:0;"><i data-lucide="x" class="icon-green"></i></button>
+    </div>
+    <form id="import-modal-form" onsubmit="submitImportModal(event)">
+      <div style="display:flex; gap:0.75rem; flex-wrap:wrap; margin-bottom:0.85rem;">
+        <label style="flex:1 1 220px; font-weight:600; font-size:0.85rem;">Target Server
+          <select name="server_id" id="import-server" required style="display:block; width:100%; margin-top:0.3rem;">
+            <option value="">— Select a server —</option>
+            {% for s in import_servers %}
+            <option value="{{ s.id }}">{{ s.name }}{% if s.ip %} ({{ s.ip }}){% endif %}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label style="flex:1 1 260px; font-weight:600; font-size:0.85rem;">Command Group Name
+          <input type="text" name="name" id="import-name" required maxlength="180" placeholder="Filled from JSON; edit to override" style="display:block; width:100%; box-sizing:border-box; margin-top:0.3rem;">
+        </label>
+      </div>
+      <label style="display:block; font-weight:600; font-size:0.85rem; margin-bottom:0.3rem;" for="import-json">Exported JSON</label>
+      <textarea name="bundle_json" id="import-json" required spellcheck="false" rows="18" placeholder='Paste the JSON from "Export" here' oninput="prefillImportName()" style="width:100%; box-sizing:border-box; font-family:Consolas, 'Courier New', monospace; font-size:0.8rem; overflow:auto; resize:vertical; white-space:pre; padding:0.6rem; border:1px solid #ddd; border-radius:6px;"></textarea>
+      <div id="import-modal-error" style="color:#c62828; font-size:0.85rem; margin-top:0.5rem; display:none; white-space:pre-wrap;"></div>
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:0.85rem;">
+        <button type="button" class="button button-quiet" onclick="closeImportModal()">Cancel</button>
+        <button type="submit" class="button button-primary" id="import-submit-btn" style="display:inline-flex; align-items:center; gap:0.35rem;"><i data-lucide="upload" class="icon-white"></i> Import</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
+<script>
+// ─── Command Group Import / Export (Admin only) ───────────────────────────
+async function openExportModal(groupId) {
+  const modal = document.getElementById("export-modal");
+  const ta = document.getElementById("export-json");
+  const err = document.getElementById("export-modal-error");
+  ta.value = "Loading...";
+  err.style.display = "none";
+  document.getElementById("export-copy-text").textContent = "Copy";
+  modal.showModal();
+  try {
+    const resp = await fetch("/apps/remote-exec/groups/" + groupId + "/export");
+    const data = await resp.json();
+    if (!data.success) throw new Error(data.error || "Export failed.");
+    ta.value = data.json;
+    document.getElementById("export-modal-title").textContent = "Export: " + data.name;
+    ta.scrollTop = 0;
+  } catch (e) {
+    ta.value = "";
+    err.textContent = String(e.message || e);
+    err.style.display = "block";
+  }
+}
+
+function closeExportModal() {
+  document.getElementById("export-modal").close();
+}
+
+async function copyExportJson() {
+  const ta = document.getElementById("export-json");
+  const label = document.getElementById("export-copy-text");
+  try {
+    await navigator.clipboard.writeText(ta.value);
+  } catch (e) {
+    ta.select();
+    document.execCommand("copy");
+  }
+  label.textContent = "Copied!";
+  setTimeout(() => { label.textContent = "Copy"; }, 2000);
+}
+
+let importNameTouched = false;
+function openImportModal() {
+  document.getElementById("import-modal-form").reset();
+  document.getElementById("import-modal-error").style.display = "none";
+  importNameTouched = false;
+  document.getElementById("import-modal").showModal();
+}
+
+function closeImportModal() {
+  document.getElementById("import-modal").close();
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const nameInput = document.getElementById("import-name");
+  if (nameInput) nameInput.addEventListener("input", () => { importNameTouched = nameInput.value.trim() !== ""; });
+});
+
+function prefillImportName() {
+  const nameInput = document.getElementById("import-name");
+  if (importNameTouched) return;
+  try {
+    const data = JSON.parse(document.getElementById("import-json").value);
+    if (data && data.group && typeof data.group.name === "string") nameInput.value = data.group.name;
+  } catch (e) { /* not valid JSON yet */ }
+}
+
+async function submitImportModal(e) {
+  e.preventDefault();
+  const form = document.getElementById("import-modal-form");
+  const err = document.getElementById("import-modal-error");
+  const btn = document.getElementById("import-submit-btn");
+  err.style.display = "none";
+  btn.disabled = true;
+  const formData = new FormData(form);
+  formData.append("csrf_token", csrfToken);
+  try {
+    const resp = await fetch("/apps/remote-exec/groups/import", { method: "POST", body: formData });
+    const data = await resp.json();
+    if (!data.success) throw new Error(data.error || "Import failed.");
+    window.location.reload();
+  } catch (ex) {
+    err.textContent = String(ex.message || ex);
+    err.style.display = "block";
+    btn.disabled = false;
+  }
+}
+</script>
+{% endif %}
 
 <style>
 @keyframes spin {
