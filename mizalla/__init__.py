@@ -126,6 +126,30 @@ def _load_project_team_roles() -> list[str]:
     return list(DEFAULT_PROJECT_TEAM_ROLES)
 
 
+def _env_int(name: str, default: int, *, minimum: int | None = None) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        val = default
+    else:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = default
+    return max(minimum, val) if minimum is not None else val
+
+
+def _env_float(name: str, default: float, *, minimum: float | None = None) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        val = default
+    else:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = default
+    return max(minimum, val) if minimum is not None else val
+
+
 def create_app(test_config: dict | None = None) -> Flask:
     # Suppress verbose "Task queue depth is X" warnings from waitress.queue
     logging.getLogger("waitress.queue").setLevel(logging.ERROR)
@@ -141,7 +165,9 @@ def create_app(test_config: dict | None = None) -> Flask:
         JIRA_BASE_URL=os.environ.get("JIRA_BASE_URL", "https://jira.qnl.qa/").strip(),
         PROJECT_TEAM_ROLES=_load_project_team_roles(),
         MAX_CONTENT_LENGTH=int(os.environ.get("MAX_CONTENT_LENGTH", 500 * 1024 * 1024)),
-        MAX_RECIPIENTS=int(os.environ.get("MAX_RECIPIENTS", "2000")),
+        MAX_RECIPIENTS=_env_int("MAX_RECIPIENTS", 2000, minimum=1),
+        MAX_THREADS=_env_int("MAX_THREADS", 10, minimum=1),
+        SMS_MAX_PER_SECOND=_env_float("SMS_MAX_PER_SECOND", 0.0, minimum=0.0),
         SENDGRID_API_KEY=os.environ.get("SENDGRID_API_KEY", "").strip(),
         UPLOAD_FOLDER=str(Path(app.instance_path) / "uploads"),
         AUTO_CREATE_DB=True,

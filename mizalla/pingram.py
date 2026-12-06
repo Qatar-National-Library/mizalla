@@ -13,12 +13,18 @@ table, a backup, and every screenshot of the settings screen.
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 
 from .azure_ai import credential, is_transport_message
 
 logger = logging.getLogger("mizalla.pingram")
+
+#: HTTP statuses that represent transient throttling or upstream faults and are
+#: safe to retry with exponential backoff.
+RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+MAX_RETRY_AFTER_SECONDS = 30.0
 
 #: Pingram serves each region from its own host. ``us`` is the default and has
 #: no regional label; the other two carry theirs as the first DNS label.
@@ -86,12 +92,26 @@ def _friendly_error(status_code: int, response_body: str = "") -> str:
     return base
 
 
+def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """Compute backoff delay in seconds, honouring numeric Retry-After when present."""
+    if exc.headers:
+        raw = exc.headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(0.0, min(float(raw.strip()), MAX_RETRY_AFTER_SECONDS))
+            except (ValueError, TypeError):
+                pass
+    return float(2 ** attempt)
+
+
 def send_sms(
     phone: str,
     message: str,
     notification_type: str = "sms",
     sender: str | None = None,
     timeout: int = SEND_TIMEOUT,
+    max_retries: int = 3,
+    sleep_fn=time.sleep,
 ) -> dict:
     """Send one SMS through Pingram.
 
@@ -99,6 +119,9 @@ def send_sms(
     failure. A dict rather than an exception because the caller is a background
     loop over hundreds of recipients, where the normal case for a failure is one
     bad number rather than a broken service.
+
+    Retries transient HTTP ``429`` and ``5xx`` responses with exponential
+    backoff (honouring numeric ``Retry-After`` headers up to 30 seconds).
 
     ``notification_type`` is a stable slug Pingram groups its analytics by. It
     is not a template id — sending directly, without a stored template, is what
@@ -120,32 +143,48 @@ def send_sms(
         # account default in place.
         payload["from"] = sender
 
-    request = urllib.request.Request(
-        f"{api_base_url()}/sms",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
+    encoded_payload = json.dumps(payload).encode("utf-8")
+    url = f"{api_base_url()}/sms"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
 
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        logger.warning("Pingram HTTP %d sending to %s: %s", exc.code, phone, error_body[:300])
-        return {"error": _friendly_error(exc.code, error_body)}
-    except Exception as exc:
-        # A transport failure names an internal host and socket internals.
-        # None of that is actionable for a member, and the raw text can echo
-        # the request, so it is replaced with a plain connectivity sentence.
-        logger.warning("Pingram transport failure sending to %s: %s", phone, exc)
-        if is_transport_message(str(exc)):
-            return {"error": f"Could not reach Pingram at {api_base_url()}. Check the "
-                             "network connection and try again."}
-        return {"error": f"The message to {phone} could not be sent: {exc}"}
+    attempts = max(1, int(max_retries))
+    body = ""
+    for attempt in range(attempts):
+        request = urllib.request.Request(
+            url,
+            data=encoded_payload,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            error_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in RETRYABLE_STATUSES and attempt < attempts - 1:
+                delay = _retry_delay(exc, attempt)
+                logger.warning(
+                    "Pingram HTTP %d sending to %s (attempt %d/%d); retrying in %.1fs",
+                    exc.code, phone, attempt + 1, attempts, delay,
+                )
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            logger.warning("Pingram HTTP %d sending to %s: %s", exc.code, phone, error_body[:300])
+            return {"error": _friendly_error(exc.code, error_body)}
+        except Exception as exc:
+            # A transport failure names an internal host and socket internals.
+            # None of that is actionable for a member, and the raw text can echo
+            # the request, so it is replaced with a plain connectivity sentence.
+            logger.warning("Pingram transport failure sending to %s: %s", phone, exc)
+            if is_transport_message(str(exc)):
+                return {"error": f"Could not reach Pingram at {api_base_url()}. Check the "
+                                 "network connection and try again."}
+            return {"error": f"The message to {phone} could not be sent: {exc}"}
 
     tracking_id = ""
     try:

@@ -25,6 +25,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 
 from .service_audit import record_service_audit
+from .bulk_runner import RateLimiter, compute_worker_count, run_parallel_sends
 from .extensions import db
 from .feature_access import has_feature_access
 from .models import FEATURE_BULK_SMS, SmsJob, SmsRecipient
@@ -159,27 +160,38 @@ def read_recipients(file_storage):
     return _read_recipients(file_storage, "PHONE")
 
 
-def _add_recipient_result(job_id, phone, status, reason=None, tracking_id=None):
+def _record_results_batch(job_id, batch):
+    """Commit a batch of (phone, status, reason, tracking_id) tuples on the single writer thread."""
+    if not batch:
+        return
     with jobs_lock:
         job = jobs.get(job_id)
         if job is None:
             return
-        db.session.add(SmsRecipient(
-            job_id=job_id, phone=phone, status=status,
-            reason=reason or "", tracking_id=tracking_id or "",
-        ))
+        db.session.add_all([
+            SmsRecipient(
+                job_id=job_id, phone=phone, status=status,
+                reason=reason or "", tracking_id=tracking_id or "",
+            )
+            for phone, status, reason, tracking_id in batch
+        ])
         db.session.commit()
-        job["results"].append({
-            "to": phone, "status": status, "reason": reason or "",
-            "tracking_id": tracking_id or "",
-        })
-        if status == "SENT":
-            job["sent"] += 1
-        else:
-            job["errors"] += 1
+        for phone, status, reason, tracking_id in batch:
+            job["results"].append({
+                "to": phone, "status": status, "reason": reason or "",
+                "tracking_id": tracking_id or "",
+            })
+            if status == "SENT":
+                job["sent"] += 1
+            else:
+                job["errors"] += 1
         if job["sent"] + job["errors"] >= job["total"]:
             job["complete"] = True
             job["completed_at"] = datetime.now(timezone.utc)
+
+
+def _add_recipient_result(job_id, phone, status, reason=None, tracking_id=None):
+    _record_results_batch(job_id, [(phone, status, reason or "", tracking_id or "")])
 
 
 def process_job(app, job_id, recipients, message, sender, created_by_name, rows_data):
@@ -205,10 +217,14 @@ def _process_job(job_id, recipients, message, sender, created_by_name, rows_data
             return
         job["created_by_name"] = created_by_name
 
-    for idx, phone in enumerate(recipients):
+    max_threads = int(current_app.config.get("MAX_THREADS", 10))
+    worker_count = compute_worker_count(len(recipients), max_threads)
+    max_per_sec = float(current_app.config.get("SMS_MAX_PER_SECOND", 0.0) or 0.0)
+    limiter = RateLimiter(max_per_sec)
+
+    def _send_one(idx: int, phone: str):
         if not PHONE_PATTERN.match(phone):
-            _add_recipient_result(job_id, phone, "ERROR", "Invalid phone number.")
-            continue
+            return (phone, "ERROR", "Invalid phone number.", "")
 
         row_data = rows_data[idx] if idx < len(rows_data) else {}
         customized_message = _substitute_template(message, row_data)
@@ -219,25 +235,32 @@ def _process_job(job_id, recipients, message, sender, created_by_name, rows_data
         # or the recipient would be billed for a multi-part SMS.
         over_limit = limit_message(customized_message, "rendered message")
         if over_limit:
-            _add_recipient_result(job_id, phone, "ERROR", over_limit)
-            continue
+            return (phone, "ERROR", over_limit, "")
 
+        limiter.acquire()
         try:
             result = send_sms(phone, customized_message, sender=sender or None)
             if "error" in result:
-                _add_recipient_result(job_id, phone, "ERROR", result["error"])
-            else:
-                _add_recipient_result(job_id, phone, "SENT", tracking_id=result.get("tracking_id", ""))
+                return (phone, "ERROR", result["error"], "")
+            return (phone, "SENT", "", result.get("tracking_id", ""))
         except Exception as exc:  # noqa: BLE001 - one bad recipient must not kill the campaign
             logger.exception("SMS send failed for %s", phone)
-            _add_recipient_result(job_id, phone, "ERROR", str(exc) or exc.__class__.__name__)
+            return (phone, "ERROR", str(exc) or exc.__class__.__name__, "")
+
+    run_parallel_sends(
+        recipients,
+        _send_one,
+        on_batch=lambda batch: _record_results_batch(job_id, batch),
+        max_workers=worker_count,
+    )
 
     with jobs_lock:
         job = jobs.get(job_id)
         if job is None:
             return
         job["complete"] = True
-        job["completed_at"] = datetime.now(timezone.utc)
+        if not job.get("completed_at"):
+            job["completed_at"] = datetime.now(timezone.utc)
         job["duration_seconds"] = int((job["completed_at"] - job["created_at"]).total_seconds())
         db_job = db.session.get(SmsJob, job_id)
         if db_job:

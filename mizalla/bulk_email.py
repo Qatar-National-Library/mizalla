@@ -17,6 +17,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.utils import secure_filename
 
 from .service_audit import record_service_audit
+from .bulk_runner import compute_worker_count, run_parallel_sends
 from .extensions import db
 from .feature_access import has_feature_access
 from .models import FEATURE_BULK_EMAIL, BulkEmailJob, BulkEmailRecipient
@@ -337,131 +338,175 @@ def make_message(sender, recipient, subject, body, attachments):
     return message
 
 
-def _add_recipient_result(job_id, to_email, status, reason=None):
+def _record_results_batch(job_id, batch):
+    """Commit a batch of (to_email, status, reason) tuples on the single writer thread."""
+    if not batch:
+        return
     with jobs_lock:
-        job = jobs[job_id]
-        db.session.add(BulkEmailRecipient(job_id=job_id, to_email=to_email, status=status, reason=reason or ""))
+        job = jobs.get(job_id)
+        if job is None:
+            return
+        db.session.add_all([
+            BulkEmailRecipient(job_id=job_id, to_email=to_email, status=status, reason=reason or "")
+            for to_email, status, reason in batch
+        ])
         db.session.commit()
-        job["results"].append({"to": to_email, "status": status, "reason": reason or ""})
-        if status == "SENT":
-            job["sent"] += 1
-        else:
-            job["errors"] += 1
+        for to_email, status, reason in batch:
+            job["results"].append({"to": to_email, "status": status, "reason": reason or ""})
+            if status == "SENT":
+                job["sent"] += 1
+            else:
+                job["errors"] += 1
         if job["sent"] + job["errors"] >= job["total"]:
             job["complete"] = True
             job["completed_at"] = datetime.now(timezone.utc)
 
 
+def _add_recipient_result(job_id, to_email, status, reason=None):
+    _record_results_batch(job_id, [(to_email, status, reason)])
+
+
 def process_job(job_id, recipients, sender, subject, body, attachments, created_by_name, api_key, rows_data, lock_pdf=None, pdf_alignment=None):
-    client = None
     client_error = None
+    SendGridAPIClient = None
+    resolved_api_key = ""
     try:
-        from sendgrid import SendGridAPIClient
-        api_key = current_app.config.get("SENDGRID_API_KEY", "")
-        if api_key:
-            client = SendGridAPIClient(api_key=api_key.strip())
+        from sendgrid import SendGridAPIClient as _SendGridAPIClient
+        SendGridAPIClient = _SendGridAPIClient
+        resolved_api_key = (current_app.config.get("SENDGRID_API_KEY", "") or "").strip()
+        if resolved_api_key:
+            # Smoke-test client construction on the coordinator thread so bad config fails fast.
+            SendGridAPIClient(api_key=resolved_api_key)
     except Exception as exc:
         client_error = str(exc) or exc.__class__.__name__
+
+    max_threads = int(current_app.config.get("MAX_THREADS", 10))
+    worker_count = compute_worker_count(len(recipients), max_threads)
+    is_testing = bool(current_app.config.get("TESTING"))
 
     job = jobs[job_id]
     job["created_by_name"] = created_by_name
 
-    try:
-        for idx, recipient in enumerate(recipients):
-            # Check for cancellation
-            with jobs_lock:
-                if job.get("cancelled"):
-                    break
+    thread_local = threading.local()
 
-            if not EMAIL_PATTERN.fullmatch(recipient):
-                _add_recipient_result(job_id, recipient, "ERROR", "Invalid email address.")
-                continue
-            if client_error:
-                _add_recipient_result(job_id, recipient, "ERROR", client_error)
-                continue
-            try:
-                # Get row data for this recipient (empty dict if no data)
-                row_data = rows_data[idx] if idx < len(rows_data) else {}
+    def _get_client():
+        client = getattr(thread_local, "client", None)
+        if client is None and SendGridAPIClient and resolved_api_key:
+            client = SendGridAPIClient(api_key=resolved_api_key)
+            thread_local.client = client
+        return client
 
-                # Substitute template variables in email body
-                customized_body = substitute_template(body, row_data)
+    def _is_cancelled() -> bool:
+        with jobs_lock:
+            return bool(job.get("cancelled"))
 
-                from sendgrid.helpers.mail import Mail, Attachment, Disposition, FileContent, FileName, FileType
-                customized_subject = substitute_template(subject, row_data)
-                message = Mail(
-                    from_email=sender,
-                    to_emails=recipient,
-                    subject=customized_subject,
-                    plain_text_content=customized_body,
-                    html_content=customized_body,
+    def _send_one(idx: int, recipient: str):
+        if _is_cancelled():
+            return None
+        if not EMAIL_PATTERN.fullmatch(recipient):
+            return (recipient, "ERROR", "Invalid email address.")
+        if client_error:
+            return (recipient, "ERROR", client_error)
+
+        client = _get_client()
+        if client is None:
+            return (recipient, "ERROR", "SendGrid API key is not configured.")
+
+        try:
+            row_data = rows_data[idx] if idx < len(rows_data) else {}
+            customized_body = substitute_template(body, row_data)
+
+            from sendgrid.helpers.mail import Mail, Attachment, Disposition, FileContent, FileName, FileType
+            customized_subject = substitute_template(subject, row_data)
+            message = Mail(
+                from_email=sender,
+                to_emails=recipient,
+                subject=customized_subject,
+                plain_text_content=customized_body,
+                html_content=customized_body,
+            )
+            for att in attachments:
+                if len(att) == 3:
+                    filename, content, should_convert = att
+                else:
+                    filename, content = att
+                    should_convert = False
+
+                customized_content = substitute_attachment(
+                    filename, content, row_data,
+                    convert_pdf=should_convert, lock_pdf=lock_pdf, pdf_alignment=pdf_alignment,
                 )
-                for att in attachments:
-                    if len(att) == 3:
-                        filename, content, should_convert = att
-                    else:
-                        filename, content = att
-                        should_convert = False
+                out_filename = Path(filename).stem + ".pdf" if (should_convert and not filename.lower().endswith(".pdf")) else filename
 
-                    # Substitute template variables in attachment for this recipient
-                    customized_content = substitute_attachment(filename, content, row_data, convert_pdf=should_convert, lock_pdf=lock_pdf, pdf_alignment=pdf_alignment)
-                    out_filename = Path(filename).stem + ".pdf" if (should_convert and not filename.lower().endswith(".pdf")) else filename
-
-                    content_type, _ = mimetypes.guess_type(out_filename)
-                    if content_type is None:
-                        content_type = "application/octet-stream"
-                    encoded_content = base64.b64encode(customized_content).decode("ascii")
-                    message.add_attachment(
-                        Attachment(
-                            FileContent(encoded_content),
-                            FileName(out_filename),
-                            FileType(content_type),
-                            Disposition("attachment"),
-                        )
+                content_type, _ = mimetypes.guess_type(out_filename)
+                if content_type is None:
+                    content_type = "application/octet-stream"
+                encoded_content = base64.b64encode(customized_content).decode("ascii")
+                message.add_attachment(
+                    Attachment(
+                        FileContent(encoded_content),
+                        FileName(out_filename),
+                        FileType(content_type),
+                        Disposition("attachment"),
                     )
+                )
 
-
-
-                # Retry logic: up to 3 attempts for transient failures
-                max_retries = 3
-                for attempt in range(max_retries):
-                    try:
-                        response = client.send(message)
-                        status_code = int(response.status_code)
-                        if 200 <= status_code < 300:
-                            _add_recipient_result(job_id, recipient, "SENT")
-                            break
-                        elif status_code in (429, 500, 502, 503) and attempt < max_retries - 1:
+            # Retry logic: up to 3 attempts for transient failures
+            max_retries = 3
+            for attempt in range(max_retries):
+                if _is_cancelled():
+                    return None
+                try:
+                    response = client.send(message)
+                    status_code = int(response.status_code)
+                    if 200 <= status_code < 300:
+                        return (recipient, "SENT", "")
+                    elif status_code in (429, 500, 502, 503) and attempt < max_retries - 1:
+                        if not is_testing:
                             time.sleep(2 ** attempt)  # Exponential backoff: 1s, 2s, 4s
-                            continue
-                        else:
-                            response_body = response.body
-                            if isinstance(response_body, bytes):
-                                response_body = response_body.decode("utf-8", errors="replace")
-                            reason = f"SendGrid API returned HTTP {status_code}"
-                            if response_body:
-                                reason = f"{reason}: {response_body}"
-                            _add_recipient_result(job_id, recipient, "ERROR", reason)
-                            break
-                    except Exception as exc:
-                        if attempt < max_retries - 1:
+                        continue
+                    else:
+                        response_body = response.body
+                        if isinstance(response_body, bytes):
+                            response_body = response_body.decode("utf-8", errors="replace")
+                        reason = f"SendGrid API returned HTTP {status_code}"
+                        if response_body:
+                            reason = f"{reason}: {response_body}"
+                        return (recipient, "ERROR", reason)
+                except Exception as exc:
+                    if attempt < max_retries - 1:
+                        if not is_testing:
                             time.sleep(2 ** attempt)
-                            continue
-                        _add_recipient_result(job_id, recipient, "ERROR", str(exc) or exc.__class__.__name__)
-                        break
-            except Exception as exc:
-                _add_recipient_result(job_id, recipient, "ERROR", str(exc) or exc.__class__.__name__)
+                        continue
+                    return (recipient, "ERROR", str(exc) or exc.__class__.__name__)
+        except Exception as exc:
+            return (recipient, "ERROR", str(exc) or exc.__class__.__name__)
+        return (recipient, "ERROR", "Unknown send failure")
+
+    try:
+        run_parallel_sends(
+            recipients,
+            _send_one,
+            on_batch=lambda batch: _record_results_batch(job_id, batch),
+            is_cancelled=_is_cancelled,
+            max_workers=worker_count,
+        )
     finally:
         with jobs_lock:
             job["complete"] = True
-            job["completed_at"] = datetime.now(timezone.utc)
+            if not job.get("completed_at"):
+                job["completed_at"] = datetime.now(timezone.utc)
             job["duration_seconds"] = int((job["completed_at"] - job["created_at"]).total_seconds())
             db_job = db.session.get(BulkEmailJob, job_id)
             if db_job:
-                db_job.completed_at = job["completed_at"]
                 db_job.duration_seconds = job["duration_seconds"]
                 db_job.sent = job["sent"]
                 db_job.errors = job["errors"]
-                db_job.summary = f"{job['total']} recipients: {job['sent']} sent, {job['errors']} errors."
+                if job.get("cancelled"):
+                    db_job.summary = f"Cancelled: {job['sent']} sent, {job['errors']} errors before cancellation."
+                else:
+                    db_job.completed_at = job["completed_at"]
+                    db_job.summary = f"{job['total']} recipients: {job['sent']} sent, {job['errors']} errors."
                 db.session.commit()
 
 
