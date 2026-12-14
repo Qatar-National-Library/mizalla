@@ -257,13 +257,19 @@ def member_edit(member_id):
             new_server_ids = set(request.form.getlist("server_ids", type=int))
 
         # Revoke access to servers that are no longer selected
-        for grant in ServerAccess.query.filter_by(member_id=member.id).all():
-            if grant.server_id not in new_server_ids:
+        existing_server_grants = {
+            grant.server_id: grant
+            for grant in ServerAccess.query.filter_by(member_id=member.id).all()
+        }
+        for srv_id, grant in existing_server_grants.items():
+            if srv_id not in new_server_ids:
                 db.session.delete(grant)
+            elif not grant.can_view:
+                grant.can_view = True
         # Grant access to newly selected servers
-        for server_id in new_server_ids - current_server_ids:
+        for server_id in new_server_ids - set(existing_server_grants.keys()):
             db.session.add(
-                ServerAccess(server_id=server_id, member_id=member.id, granted_by_id=current_user.id)
+                ServerAccess(server_id=server_id, member_id=member.id, granted_by_id=current_user.id, can_view=True)
             )
 
         db.session.commit()

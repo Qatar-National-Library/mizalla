@@ -43,9 +43,9 @@
               <input type="text" name="name" required value="{{ group.name if group else '' }}" placeholder="e.g. Deploy Web Frontend, Full Nightly Backup" style="width:100%; padding:0.5rem; border:1px solid #ccc; border-radius:4px;">
             </label>
             <label style="flex:1 1 200px;">
-              Target Server <span style="color:#c62828;">*</span>
-              <select name="server_id" id="group-target-server-select" required {% if group %}disabled{% endif %} onchange="filterAvailableItemsByServerOS()" style="width:100%; padding:0.5rem; border:1px solid #ccc; border-radius:4px;">
-                <option value="">-- Choose Target Server --</option>
+              Target Server <span class="muted" style="font-size:0.78rem; font-weight:normal;">(Optional &mdash; General if blank)</span>
+              <select name="server_id" id="group-target-server-select" {% if group %}disabled{% endif %} onchange="filterAvailableItemsByServerOS()" style="width:100%; padding:0.5rem; border:1px solid #ccc; border-radius:4px;">
+                <option value=""{% if group and group.server_id is none %} selected{% endif %}>General (Any Server)</option>
                 {% for s in servers %}
                 <option value="{{ s.id }}"{% if group and group.server_id == s.id %} selected{% endif %}
                   data-os="{{ (s.operating_system or '')|lower }}"
@@ -62,7 +62,7 @@
                 No verified servers available. Connect to a server at least once from the dashboard before creating a Command Group.
               </small>
               {% endif %}
-              {% if group %}<input type="hidden" name="server_id" value="{{ group.server_id }}">{% endif %}
+              {% if group %}<input type="hidden" name="server_id" value="{{ group.server_id or '' }}">{% endif %}
             </label>
           </div>
 

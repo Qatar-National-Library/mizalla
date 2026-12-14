@@ -462,7 +462,6 @@ def test_user_permissions_and_access_control(client, app, setup_lifecycle_data):
         assert user_can_edit_group(user, group) is False
         assert user_can_duplicate_group(user, group) is False
         assert user_can_delete_group(user, group) is False
-        assert user_can_run_group(user, group) is False
 
     # 1. Attempting unauthorized create item
     unauth_item_create = client.post(
@@ -501,8 +500,17 @@ def test_user_permissions_and_access_control(client, app, setup_lifecycle_data):
     with app.app_context():
         assert db.session.get(CommandGroup, group_id) is not None
 
-    # 5. Attempting unauthorized run
-    unauth_run = client.post(f"/apps/remote-exec/run/group/{group_id}")
+    # 5. Attempting unauthorized run (group on a server user does NOT have access to)
+    with app.app_context():
+        other_srv = Server(name="Unassigned Server", ip="10.99.99.99", operating_system="Ubuntu", os_type="linux")
+        db.session.add(other_srv)
+        db.session.flush()
+        unassigned_group = CommandGroup(name="Unassigned Group", server_id=other_srv.id, created_by_id=admin_id)
+        db.session.add(unassigned_group)
+        db.session.commit()
+        unassigned_group_id = unassigned_group.id
+
+    unauth_run = client.post(f"/apps/remote-exec/run/group/{unassigned_group_id}")
     assert unauth_run.status_code == 403
 
     # 6. Now Admin grants permissions to standard user:

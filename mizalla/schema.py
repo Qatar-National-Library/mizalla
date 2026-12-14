@@ -2,7 +2,7 @@ from sqlalchemy import Column, MetaData, Table, inspect
 from sqlalchemy.schema import CreateTable
 
 from .extensions import db
-from .models import ProjectMembership
+from .models import CommandGroup, ProjectMembership
 from .role_meta import MEMBERSHIP_ROLES
 
 
@@ -179,6 +179,39 @@ def rebuild_membership_role_constraint(connection) -> bool:
     return True
 
 
+def rebuild_command_group_nullable_server_id(connection) -> bool:
+    """Rebuild command_group so server_id is nullable (supports General Command Groups)."""
+    cols = connection.exec_driver_sql("PRAGMA table_info('command_group')").fetchall()
+    if not cols:
+        return False
+    server_id_col = next((c for c in cols if c[1] == "server_id"), None)
+    if server_id_col is None or server_id_col[3] == 0:
+        return False
+
+    rebuild_name = "command_group__nullable_server_upgrade"
+    source = CommandGroup.__table__
+    metadata = MetaData()
+    for column in source.columns:
+        for fk in column.foreign_keys:
+            if fk.column.table.name not in metadata.tables:
+                Table(
+                    fk.column.table.name,
+                    metadata,
+                    Column(fk.column.name, fk.column.type, primary_key=True),
+                )
+    staged = source.to_metadata(metadata)
+    staged.name = rebuild_name
+    columns = ", ".join(f'"{column.name}"' for column in CommandGroup.__table__.columns)
+
+    connection.exec_driver_sql(str(CreateTable(staged).compile(connection.engine)))
+    connection.exec_driver_sql(
+        f'INSERT INTO "{rebuild_name}" ({columns}) SELECT {columns} FROM "command_group"'
+    )
+    connection.exec_driver_sql('DROP TABLE "command_group"')
+    connection.exec_driver_sql(f'ALTER TABLE "{rebuild_name}" RENAME TO "command_group"')
+    return True
+
+
 def upgrade_schema() -> bool:
     """Bring an existing SQLite database up to the current schema.
 
@@ -205,6 +238,7 @@ def upgrade_schema() -> bool:
             connection.exec_driver_sql(
                 'UPDATE "command_item" SET "updated_on" = "created_on" WHERE "updated_on" IS NULL'
             )
+        rebuild_command_group_nullable_server_id(connection)
         # Runs after the column additions above, so the copy picks up any column
         # that was just added and the rebuilt table already carries it.
         return rebuild_membership_role_constraint(connection)

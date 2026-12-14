@@ -214,7 +214,7 @@
           <div class="devices-stack" style="display: flex; flex-direction: column; gap: 0.45rem; max-height: 240px; overflow-y: auto; padding-right: 0.2rem;">
             {% for device in devices %}
             <label class="checkbox-row device-check-item" style="display: flex; align-items: flex-start; gap: 0.5rem; margin-bottom: 0.35rem; font-size: 0.85rem;">
-              <input type="checkbox" name="device_ids" value="{{ device.id }}" {% if current_device_ids and device.id in current_device_ids %}checked{% endif %} class="device-checkbox" style="margin-top: 0.2rem;">
+              <input type="checkbox" name="device_ids" value="{{ device.id }}" form="member-edit-form" {% if current_device_ids and device.id in current_device_ids %}checked{% endif %} class="device-checkbox" style="margin-top: 0.2rem;">
               <span style="line-height: 1.35;">
                 <strong style="color: var(--ink);">{{ device.name }}</strong>
                 <small class="muted" style="display: block; font-size: 0.75rem;">{{ device.device_id }}</small>
@@ -243,7 +243,7 @@
             <article class="server-item-box" id="server-card-{{ server.id }}" style="padding: 0.75rem 0.85rem; border: 1px solid var(--line); border-radius: 4px; background: #fafbf9;">
               <div style="display: flex; align-items: flex-start; gap: 0.65rem;">
                 <label class="checkbox-inline" style="margin: 0; cursor: pointer; padding-top: 0.15rem;" title="Grant access to {{ server.name }}">
-                  <input type="checkbox" name="server_ids" value="{{ server.id }}" {% if current_server_ids and server.id in current_server_ids %}checked{% endif %} class="server-checkbox" style="margin: 0; width: 1.15rem; height: 1.15rem; cursor: pointer;">
+                  <input type="checkbox" name="server_ids" value="{{ server.id }}" {% if current_server_ids and server.id in current_server_ids %}checked{% endif %} form="member-edit-form" class="server-checkbox" style="margin: 0; width: 1.15rem; height: 1.15rem; cursor: pointer;">
                 </label>
                 <div style="flex: 1; min-width: 0;">
                   <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.5rem; margin-bottom: 0.25rem;">

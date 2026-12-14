@@ -59,10 +59,10 @@ _threads_lock = threading.Lock()
 def user_can_view_server(user: Member, server: Server) -> bool:
     if getattr(user, "is_admin", False):
         return True
+    if server is None:
+        return False
     grant = ServerAccess.query.filter_by(server_id=server.id, member_id=user.id).first()
-    if grant is not None:
-        return bool(grant.can_view)
-    return True
+    return bool(grant and grant.can_view)
 
 
 def user_can_edit_server(user: Member, server: Server) -> bool:
@@ -81,10 +81,11 @@ def user_can_add_group(user: Member) -> bool:
 
 
 def user_can_view_group(user: Member, group: CommandGroup) -> bool:
-    if getattr(user, "is_admin", False) or group.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
         return True
-    perm = CommandGroupPermission.query.filter_by(group_id=group.id, user_id=user.id).first()
-    return bool(perm and (perm.can_view or perm.can_run or perm.can_edit))
+    if group.server_id is None:
+        return True
+    return bool(group.server and user_can_view_server(user, group.server))
 
 
 def user_can_run_group(user: Member, group: CommandGroup) -> bool:
@@ -93,7 +94,11 @@ def user_can_run_group(user: Member, group: CommandGroup) -> bool:
 
 
 def user_can_view_group_logs(user: Member, group: CommandGroup) -> bool:
-    if getattr(user, "is_admin", False) or group.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
+        return True
+    if not user_can_view_group(user, group):
+        return False
+    if group.created_by_id == user.id:
         return True
     perm = CommandGroupPermission.query.filter_by(group_id=group.id, user_id=user.id).first()
     if not perm:
@@ -102,7 +107,11 @@ def user_can_view_group_logs(user: Member, group: CommandGroup) -> bool:
 
 
 def user_can_edit_group(user: Member, group: CommandGroup) -> bool:
-    if getattr(user, "is_admin", False) or group.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
+        return True
+    if not user_can_view_group(user, group):
+        return False
+    if group.created_by_id == user.id:
         return True
     perm = CommandGroupPermission.query.filter_by(group_id=group.id, user_id=user.id).first()
     return bool(perm and perm.can_edit)
@@ -114,17 +123,22 @@ def user_can_delete_group(user: Member, group: CommandGroup) -> bool:
 
 
 def user_can_duplicate_group(user: Member, group: CommandGroup) -> bool:
-    if getattr(user, "is_admin", False) or group.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
+        return True
+    if not user_can_view_group(user, group):
+        return False
+    if group.created_by_id == user.id:
         return True
     perm = CommandGroupPermission.query.filter_by(group_id=group.id, user_id=user.id).first()
     return bool(perm and (perm.can_duplicate or perm.can_edit))
 
 
 def user_can_view_item(user: Member, item: CommandItem) -> bool:
-    if getattr(user, "is_admin", False) or item.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
         return True
-    perm = CommandItemPermission.query.filter_by(command_item_id=item.id, user_id=user.id).first()
-    return bool(perm and (perm.can_view or perm.can_edit))
+    if item.server_id is None:
+        return True
+    return bool(item.server and user_can_view_server(user, item.server))
 
 
 def user_can_run_item(user: Member, item: CommandItem) -> bool:
@@ -133,7 +147,11 @@ def user_can_run_item(user: Member, item: CommandItem) -> bool:
 
 
 def user_can_view_item_logs(user: Member, item: CommandItem) -> bool:
-    if getattr(user, "is_admin", False) or item.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
+        return True
+    if not user_can_view_item(user, item):
+        return False
+    if item.created_by_id == user.id:
         return True
     perm = CommandItemPermission.query.filter_by(command_item_id=item.id, user_id=user.id).first()
     if not perm:
@@ -142,7 +160,11 @@ def user_can_view_item_logs(user: Member, item: CommandItem) -> bool:
 
 
 def user_can_edit_item(user: Member, item: CommandItem) -> bool:
-    if getattr(user, "is_admin", False) or item.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
+        return True
+    if not user_can_view_item(user, item):
+        return False
+    if item.created_by_id == user.id:
         return True
     perm = CommandItemPermission.query.filter_by(command_item_id=item.id, user_id=user.id).first()
     return bool(perm and perm.can_edit)
@@ -154,7 +176,11 @@ def user_can_delete_item(user: Member, item: CommandItem) -> bool:
 
 
 def user_can_duplicate_item(user: Member, item: CommandItem) -> bool:
-    if getattr(user, "is_admin", False) or item.created_by_id == user.id:
+    if getattr(user, "is_admin", False):
+        return True
+    if not user_can_view_item(user, item):
+        return False
+    if item.created_by_id == user.id:
         return True
     perm = CommandItemPermission.query.filter_by(command_item_id=item.id, user_id=user.id).first()
     return bool(perm and (perm.can_duplicate or perm.can_edit))
@@ -279,7 +305,7 @@ def dispatch_command_item(
     audit = CommandAudit(
         task_id=task_id,
         user_id=user_id,
-        server_id=server_id,
+        server_id=effective_server_id,
         command_item_id=item.id,
         entry_type="item",
         title=item.name,
@@ -302,7 +328,7 @@ def dispatch_command_item(
             a.start_time = datetime.now(timezone.utc)
             db.session.commit()
 
-            cred = get_effective_credential(server_id, user_id)
+            cred = get_effective_credential(effective_server_id, user_id)
 
             if item_command_type == "local":
                 # PyWA server local command
@@ -373,6 +399,7 @@ def dispatch_command_group(
     uploaded_files: Optional[List[Tuple[str, bytes]]] = None,
     client_ip: str = "",
     app=None,
+    server_id: Optional[int] = None,
 ) -> CommandAudit:
     """Dispatches a CommandGroup sequentially in a single persistent SSH session."""
     app = app or current_app._get_current_object()
@@ -380,8 +407,10 @@ def dispatch_command_group(
     if not group:
         raise ValueError(f"CommandGroup {group_id} not found.")
 
-    server_id = group.server_id
-    server = db.session.get(Server, server_id)
+    effective_server_id = server_id if server_id is not None else group.server_id
+    if effective_server_id is None:
+        raise ValueError("Target server is required to run a General Command Group.")
+    server = db.session.get(Server, effective_server_id)
     task_id = f"grp_{int(time.time())}_{secrets.token_hex(6)}"
     vars_dict = variables or {}
 
@@ -435,7 +464,7 @@ def dispatch_command_group(
     audit = CommandAudit(
         task_id=task_id,
         user_id=user_id,
-        server_id=server_id,
+        server_id=effective_server_id,
         group_id=group.id,
         entry_type="group",
         title=group.name,
@@ -459,7 +488,7 @@ def dispatch_command_group(
             a.start_time = datetime.now(timezone.utc)
             db.session.commit()
 
-            cred = get_effective_credential(server_id, user_id)
+            cred = get_effective_credential(effective_server_id, user_id)
             if not cred:
                 a.status = COMMAND_STATUS_FAILED
                 a.end_time = datetime.now(timezone.utc)

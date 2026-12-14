@@ -123,7 +123,13 @@ def dashboard():
 
     # Historical Audits (paginated 25 per page)
     # Filter audits to commands on accessible servers
+    accessible_server_ids = [s.id for s in servers]
     query = CommandAudit.query.order_by(CommandAudit.created_at.desc())
+    if not current_user.is_admin:
+        if accessible_server_ids:
+            query = query.filter(CommandAudit.server_id.in_(accessible_server_ids))
+        else:
+            query = query.filter(CommandAudit.id == -1)
     total_audits = query.count()
     total_pages = max(1, math.ceil(total_audits / per_page))
     page = max(1, min(page, total_pages))
@@ -504,6 +510,8 @@ def get_run_modal_data(entry_type: str, target_id: int):
     variables_map = {}
     has_upload = False
 
+    is_general = False
+    available_servers = []
     if entry_type == "item":
         item = CommandItem.query.get_or_404(target_id)
         if not user_can_run_item(current_user, item):
@@ -539,7 +547,14 @@ def get_run_modal_data(entry_type: str, target_id: int):
             return jsonify(error="Permission denied to run this Command Group."), 403
 
         title = group.name
-        server_name = group.server.name if group.server else "Unknown Server"
+        is_general = (group.server_id is None)
+        server_name = group.server.name if group.server else "General (Any Server)"
+        if is_general:
+            available_servers = [
+                {"id": s.id, "name": s.name, "ip": s.ip}
+                for s in Server.query.order_by(Server.name).all()
+                if user_can_view_server(current_user, s)
+            ]
 
         # Loop through all group items preserving sequence and grouping variables
         items_data = []
@@ -594,6 +609,8 @@ def get_run_modal_data(entry_type: str, target_id: int):
         entry_type=entry_type,
         target_id=target_id,
         has_upload=has_upload,
+        is_general=is_general,
+        available_servers=available_servers,
         total_variables=total_distinct_vars,
         variables=list(variables_map.values()),
         items=items_data if entry_type == "group" else [],
@@ -625,6 +642,8 @@ def execute_target(entry_type: str, target_id: int):
             if f.filename:
                 uploaded_files.append((f.filename, f.read()))
 
+    is_general = False
+    available_servers = []
     if entry_type == "item":
         msg = "Command Items cannot be run directly. Add them to a Command Group to run on a target server."
         return jsonify(
@@ -636,7 +655,20 @@ def execute_target(entry_type: str, target_id: int):
     group = CommandGroup.query.get_or_404(target_id)
     if not user_can_run_group(current_user, group):
         return jsonify(error="Permission denied to run this group."), 403
-    if group.server and not user_can_view_server(current_user, group.server):
+
+    target_server_id = group.server_id
+    if target_server_id is None:
+        raw_sid = request.json.get("server_id") if request.is_json else request.form.get("server_id")
+        try:
+            target_server_id = int(raw_sid) if raw_sid not in (None, "") else None
+        except (ValueError, TypeError):
+            target_server_id = None
+        if not target_server_id:
+            return jsonify(success=False, error="Please select a target server to run this General Command Group."), 400
+        chosen_server = db.session.get(Server, target_server_id)
+        if not chosen_server or not user_can_view_server(current_user, chosen_server):
+            return jsonify(success=False, error="Access to selected target server is denied."), 403
+    elif group.server and not user_can_view_server(current_user, group.server):
         return jsonify(error="Access to target server is denied."), 403
 
     # Validate variable types according to declarations
@@ -665,6 +697,7 @@ def execute_target(entry_type: str, target_id: int):
         variables=variables,
         uploaded_files=uploaded_files,
         client_ip=client_ip,
+        server_id=target_server_id,
     )
 
     return jsonify(
@@ -682,6 +715,14 @@ def execute_target(entry_type: str, target_id: int):
 def get_audit_last_10(audit_id: int):
     """Lazy-loads the last 10 lines of output for the accordion body."""
     audit = CommandAudit.query.get_or_404(audit_id)
+    if not current_user.is_admin and audit.server_id is not None:
+        srv = db.session.get(Server, audit.server_id)
+        if not srv or not user_can_view_server(current_user, srv):
+            return jsonify(
+                success=False,
+                error="Access to this server's execution logs is restricted.",
+                restricted=True,
+            ), 403
 
     # Check can_view_logs permission
     can_view = False
@@ -716,6 +757,11 @@ def get_audit_last_10(audit_id: int):
 def get_audit_full_log(audit_id: int):
     """Full-screen viewer for complete command log."""
     audit = CommandAudit.query.get_or_404(audit_id)
+    if not current_user.is_admin and audit.server_id is not None:
+        srv = db.session.get(Server, audit.server_id)
+        if not srv or not user_can_view_server(current_user, srv):
+            flash("You do not have access to this server's execution logs.", "error")
+            return redirect(url_for("remote_exec.dashboard"))
 
     # Check can_view_logs permission
     can_view = False
@@ -740,6 +786,10 @@ def get_audit_full_log(audit_id: int):
 def get_audit_live_stream(audit_id: int):
     """Returns real-time execution status and logs for the live terminal modal."""
     audit = CommandAudit.query.get_or_404(audit_id)
+    if not current_user.is_admin and audit.server_id is not None:
+        srv = db.session.get(Server, audit.server_id)
+        if not srv or not user_can_view_server(current_user, srv):
+            return jsonify(error="Access to this server's execution logs is restricted."), 403
 
     can_view = False
     if current_user.is_admin:
@@ -1227,19 +1277,22 @@ def group_create():
         stop_on_error = bool(request.form.get("stop_on_error", True))
         item_ids = request.form.getlist("item_ids[]") or request.form.getlist("item_ids")
 
-        if not name or not server_id:
-            flash("Group name and target server are required.", "error")
+        if not name:
+            flash("Group name is required.", "error")
             return render_template("command_group_form.html", group=None, servers=connectable_servers, available_items=available_items, can_add_item=can_add_item, can_edit_item=can_edit_item)
 
-        target_server = Server.query.get(server_id)
-        if not target_server or not user_can_view_server(current_user, target_server):
-            flash("Selected target server is not accessible.", "error")
-            return render_template("command_group_form.html", group=None, servers=connectable_servers, available_items=available_items, can_add_item=can_add_item, can_edit_item=can_edit_item)
+        if server_id:
+            target_server = Server.query.get(server_id)
+            if not target_server or not user_can_view_server(current_user, target_server):
+                flash("Selected target server is not accessible.", "error")
+                return render_template("command_group_form.html", group=None, servers=connectable_servers, available_items=available_items, can_add_item=can_add_item, can_edit_item=can_edit_item)
 
-        auth = get_server_user_auth_status(target_server, current_user)
-        if not auth["is_connectable"]:
-            flash("You must connect to this server at least once before creating a Command Group on it.", "error")
-            return render_template("command_group_form.html", group=None, servers=connectable_servers, available_items=available_items, can_add_item=can_add_item, can_edit_item=can_edit_item)
+            auth = get_server_user_auth_status(target_server, current_user)
+            if not auth["is_connectable"]:
+                flash("You must connect to this server at least once before creating a Command Group on it.", "error")
+                return render_template("command_group_form.html", group=None, servers=connectable_servers, available_items=available_items, can_add_item=can_add_item, can_edit_item=can_edit_item)
+        else:
+            server_id = None
 
         group = CommandGroup(
             server_id=server_id,

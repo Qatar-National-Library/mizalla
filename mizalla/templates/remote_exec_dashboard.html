@@ -260,7 +260,7 @@
               <span class="chevron" id="group-chevron-{{ grp.id }}" style="display:inline-flex; align-items:center; transition:transform 0.2s ease; color:var(--muted); transform: {% if is_grp_running %}rotate(180deg){% else %}rotate(0deg){% endif %};"><i data-lucide="chevron-down" class="icon-green"></i></span>
               <strong style="font-size: 1.05rem;">{{ grp.name }}</strong>
               <span class="tag" style="font-size:0.7rem; background:#f0f4f8; color:#333; padding:0.1rem 0.35rem; border-radius:3px;">
-                {{ grp.server.name if grp.server else "Server" }}
+                {{ grp.server.name if grp.server else "General (Any Server)" }}
               </span>
               <span class="tag" style="font-size:0.7rem; background:rgba(0,0,0,0.06); padding:0.1rem 0.35rem; border-radius:3px; display:inline-flex; align-items:center; gap:0.25rem;">
                 {% if grp.run_in_parallel %}<i data-lucide="zap" class="icon-green"></i> Parallel{% else %}<i data-lucide="link" class="icon-green"></i> Sequential{% endif %}
@@ -562,6 +562,15 @@
     <form id="run-modal-form" onsubmit="submitRunModal(event)">
       <input type="hidden" id="run-entry-type" value="">
       <input type="hidden" id="run-target-id" value="">
+
+      <!-- Target Server selector for General Command Groups -->
+      <div id="run-server-select-container" style="display:none; margin-bottom: 1rem;">
+        <label for="run-target-server-select" style="display:block; font-weight:600; font-size:0.85rem; margin-bottom:0.35rem;">
+          Target Server <span style="color:#c62828;">*</span>
+        </label>
+        <select id="run-target-server-select" name="server_id" style="width:100%; padding:0.5rem; border:1px solid #ccc; border-radius:4px; font-size:0.88rem;">
+        </select>
+      </div>
 
       <!-- Container for dynamic variables -->
       <div id="run-variables-container" style="display:flex; flex-direction:column; gap:0.85rem; margin-bottom: 1.25rem;">
@@ -1355,8 +1364,8 @@ async function openRunModal(entryType, targetId) {
 
     const totalVars = (typeof data.total_variables === "number") ? data.total_variables : (data.variables ? data.variables.length : 0);
 
-    // If no variables and no file upload needed, run immediately without opening modal
-    if (totalVars === 0 && !data.has_upload) {
+    // If no variables, no file upload, and not a General group, run immediately without opening modal
+    if (totalVars === 0 && !data.has_upload && !data.is_general) {
       const formData = new FormData();
       formData.append("csrf_token", csrfToken);
       try {
@@ -1385,6 +1394,43 @@ async function openRunModal(entryType, targetId) {
     typeEyebrow.textContent = (entryType === "group") ? "RUN COMMAND GROUP" : "RUN COMMAND ITEM";
     title.textContent = data.title;
     server.textContent = "Target Server: " + data.server_name;
+
+    const serverSelectWrap = document.getElementById("run-server-select-container");
+    const serverSelect = document.getElementById("run-target-server-select");
+    const submitBtn = document.getElementById("run-submit-btn");
+    if (serverSelectWrap && serverSelect) {
+      serverSelect.innerHTML = "";
+      if (data.is_general) {
+        serverSelectWrap.style.display = "block";
+        serverSelect.required = true;
+        const srvs = Array.isArray(data.available_servers) ? data.available_servers : [];
+        if (srvs.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No accessible servers available";
+          opt.disabled = true;
+          opt.selected = true;
+          serverSelect.appendChild(opt);
+          if (submitBtn) submitBtn.disabled = true;
+        } else {
+          const placeholder = document.createElement("option");
+          placeholder.value = "";
+          placeholder.textContent = "-- Choose Target Server --";
+          serverSelect.appendChild(placeholder);
+          srvs.forEach((s) => {
+            const opt = document.createElement("option");
+            opt.value = s.id;
+            opt.textContent = `${s.name} (${s.ip})`;
+            serverSelect.appendChild(opt);
+          });
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      } else {
+        serverSelectWrap.style.display = "none";
+        serverSelect.required = false;
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
     // For groups, file inputs are embedded directly in the upload step fieldsets below
     if (entryType === "group") {
       uploadContainer.style.display = "none";

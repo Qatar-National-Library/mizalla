@@ -390,7 +390,7 @@ class ServerAccess(db.Model):
     __tablename__ = "server_access"
 
     id = db.Column(db.Integer, primary_key=True)
-    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="CASCADE"), nullable=False, index=True)
+    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="SET NULL"), nullable=True, index=True)
     member_id = db.Column(db.Integer, db.ForeignKey("member.id", ondelete="CASCADE"), nullable=False, index=True)
     granted_by_id = db.Column(db.Integer, db.ForeignKey("member.id", ondelete="SET NULL"), nullable=True)
     granted_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
@@ -785,7 +785,7 @@ class ServerCredential(db.Model):
     __tablename__ = "server_credential"
 
     id = db.Column(db.Integer, primary_key=True)
-    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="CASCADE"), nullable=False, index=True)
+    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="SET NULL"), nullable=True, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey("member.id", ondelete="CASCADE"), nullable=True, index=True)
     is_default = db.Column(db.Boolean, nullable=False, default=False)
     username = db.Column(db.String(80), nullable=False, default="")
@@ -992,7 +992,7 @@ class CommandGroup(db.Model):
     __tablename__ = "command_group"
 
     id = db.Column(db.Integer, primary_key=True)
-    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="CASCADE"), nullable=False, index=True)
+    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="SET NULL"), nullable=True, index=True)
     name = db.Column(db.String(180), nullable=False)
     description = db.Column(db.Text, nullable=False, default="")
     run_in_parallel = db.Column(db.Boolean, nullable=False, default=False)
@@ -1000,7 +1000,7 @@ class CommandGroup(db.Model):
     created_by_id = db.Column(db.Integer, db.ForeignKey("member.id", ondelete="CASCADE"), nullable=False, index=True)
     created_on = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), index=True)
 
-    server = db.relationship("Server", backref=db.backref("command_groups", cascade="all, delete-orphan", lazy="dynamic"))
+    server = db.relationship("Server", backref=db.backref("command_groups", lazy="dynamic"))
     creator = db.relationship("Member", backref=db.backref("created_command_groups", cascade="all, delete-orphan", lazy="dynamic"))
     items = db.relationship("CommandGroupItem", back_populates="group", cascade="all, delete-orphan", order_by="CommandGroupItem.sequence_order")
     permissions = db.relationship("CommandGroupPermission", back_populates="group", cascade="all, delete-orphan")
@@ -1067,7 +1067,7 @@ class CommandAudit(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     task_id = db.Column(db.String(64), unique=True, nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey("member.id", ondelete="CASCADE"), nullable=False, index=True)
-    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="CASCADE"), nullable=False, index=True)
+    server_id = db.Column(db.Integer, db.ForeignKey("server.id", ondelete="SET NULL"), nullable=True, index=True)
     group_id = db.Column(db.Integer, db.ForeignKey("command_group.id", ondelete="SET NULL"), nullable=True, index=True)
     command_item_id = db.Column(db.Integer, db.ForeignKey("command_item.id", ondelete="SET NULL"), nullable=True, index=True)
 
