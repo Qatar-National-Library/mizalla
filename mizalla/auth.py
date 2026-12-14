@@ -119,6 +119,41 @@ def send_password_reset_email(member: Member, token: str, is_welcome: bool = Fal
     return send_email(member.email, subject, html_body, text_body)
 
 
+def send_welcome_service_email(member: Member) -> bool:
+    """Send a welcome email with the login/service link when an admin sets the password directly."""
+    login_url = url_for("auth.login", _external=True)
+    subject = "Welcome to Mizalla – Your Account Is Ready"
+    headline = "Welcome to Mizalla!"
+    subtext = (
+        f"Hello {member.name},<br><br>"
+        "An administrator has created an account for you on Mizalla and configured your password. "
+        "You can sign in now using your email address and the password provided by your administrator."
+    )
+    html_body = f"""
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 2rem; border: 1px solid #e2e8f0; border-radius: 8px; background: #ffffff;">
+      <div style="text-align: center; margin-bottom: 2rem;">
+        <h2 style="color: #103e30; margin: 0;">Mizalla</h2>
+        <p style="color: #64748b; font-size: 0.9rem; margin-top: 0.25rem;">Qatar National Library Internal Services</p>
+      </div>
+      <h3 style="color: #0f172a; margin-top: 0;">{headline}</h3>
+      <p style="color: #334155; line-height: 1.6; font-size: 0.95rem;">{subtext}</p>
+      <div style="text-align: center; margin: 2rem 0;">
+        <a href="{login_url}" style="background-color: #103e30; color: #ffffff; padding: 0.8rem 1.8rem; text-decoration: none; border-radius: 6px; font-weight: 600; display: inline-block;">Sign In to Mizalla</a>
+      </div>
+      <p style="color: #64748b; font-size: 0.85rem; word-break: break-all;">
+        Or copy and paste this link into your browser:<br>
+        <a href="{login_url}" style="color: #103e30;">{login_url}</a>
+      </p>
+      <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 2rem 0;">
+      <p style="color: #94a3b8; font-size: 0.8rem; text-align: center; margin: 0;">
+        This is an automated notice from Mizalla. Please do not reply directly to this email.
+      </p>
+    </div>
+    """
+    text_body = f"{headline}\n\nHello {member.name},\n\nYour Mizalla account is ready. Sign in at:\n{login_url}\n"
+    return send_email(member.email, subject, html_body, text_body)
+
+
 @bp.route("/login", methods=["GET", "POST"])
 def login():
     error = None

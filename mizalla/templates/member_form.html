@@ -122,6 +122,15 @@
                   <span class="pm-tag">not configured: {{ card.missing | join(', ') }}</span>
                   {% endif %}
                 </label>
+              {% elif card.key == 'analytics' %}
+                <label class="checkbox-row">
+                  <input type="checkbox" name="feature_ids" value="analytics" id="cb-analytics" {% if 'analytics' in current_feature_ids %}checked{% endif %} onchange="updatePanelStates(true)">
+                  <span>{{ card.label }}</span>
+                  <p class="checkbox-note">{{ card.note }}</p>
+                  {% if not card.configured %}
+                  <span class="pm-tag">not configured: {{ card.missing | join(', ') }}</span>
+                  {% endif %}
+                </label>
               {% else %}
                 <label class="checkbox-row">
                   <input type="checkbox" name="feature_ids" value="{{ card.key }}" {% if card.key in current_feature_ids %}checked{% endif %}>
@@ -399,6 +408,34 @@
           <p class="muted" style="font-size: 0.82rem; margin: 0;">No registered servers found.</p>
         {% endif %}
       </section>
+
+      <!-- PANEL 3: GOOGLE ANALYTICS PROPERTIES -->
+      <section class="detail-section side-panel-box" id="registered-ga-properties-panel" style="margin-top: 1.25rem;">
+        <div class="section-heading" style="margin-bottom: 0.6rem;">
+          <div>
+            <p class="eyebrow" style="margin-bottom: 0.15rem;">ANALYTICS / {{ ga_properties|length }}</p>
+            <h2 style="font-size: 1.15rem; margin: 0;">Google Analytics Properties</h2>
+          </div>
+        </div>
+        <p class="muted" style="font-size: 0.8rem; margin: 0 0 0.85rem; line-height: 1.4;">Select which Google Analytics properties this member may view.</p>
+
+        {% if ga_properties %}
+          <div class="ga-props-stack" style="display: flex; flex-direction: column; gap: 0.45rem; max-height: 280px; overflow-y: auto; padding-right: 0.2rem;">
+            {% for prop in ga_properties %}
+            <label class="checkbox-row ga-prop-check-item" style="display: flex; align-items: flex-start; gap: 0.5rem; margin-bottom: 0.35rem; font-size: 0.85rem;">
+              <input type="checkbox" name="ga_property_ids" value="{{ prop.id }}" {% if current_ga_property_ids and prop.id in current_ga_property_ids %}checked{% endif %} form="member-edit-form" class="ga-prop-checkbox" style="margin-top: 0.2rem;">
+              <span style="line-height: 1.35;">
+                <strong style="color: var(--ink);">{{ prop.friendly_label }}</strong>
+                {% if prop.all_members %}<span class="pm-tag" style="margin-left: 0.25rem;">All members</span>{% endif %}
+                <small class="muted" style="display: block; font-size: 0.75rem;">ID: {{ prop.property_id }}{% if prop.account_name %} &middot; {{ prop.account_name }}{% endif %}</small>
+              </span>
+            </label>
+            {% endfor %}
+          </div>
+        {% else %}
+          <p class="muted" style="font-size: 0.82rem; margin: 0;">No Google Analytics properties configured yet. Sync or add properties under <strong>Analytics Properties</strong> in Admin.</p>
+        {% endif %}
+      </section>
     </div>
   </div>
 </form>
@@ -572,8 +609,8 @@ function updateAdminServiceVisibility() {
   }
 }
 
-// State toggling for Registered Devices and Registered Servers panels
-function updatePanelStates() {
+// State toggling for Registered Devices, Registered Servers, and Google Analytics Properties panels
+function updatePanelStates(fromUserToggle) {
   // 1. Bulk Messenger -> Registered Devices Panel
   var bulkCb = document.getElementById('cb-bulk-whatsapp');
   var devicesPanel = document.getElementById('registered-devices-panel');
@@ -607,6 +644,25 @@ function updatePanelStates() {
         btn.style.pointerEvents = '';
       }
     });
+  }
+
+  // 3. Google Analytics -> Registered GA Properties Panel
+  var analyticsCb = document.getElementById('cb-analytics');
+  var gaPanel = document.getElementById('registered-ga-properties-panel');
+  if (gaPanel) {
+    var isAnalyticsEnabled = analyticsCb && analyticsCb.checked;
+    gaPanel.classList.toggle('panel-disabled', !isAnalyticsEnabled);
+    var gaInputs = gaPanel.querySelectorAll('input[type="checkbox"].ga-prop-checkbox');
+    var anyGaChecked = false;
+    gaInputs.forEach(function(input) {
+      input.disabled = !isAnalyticsEnabled;
+      if (input.checked) anyGaChecked = true;
+    });
+    if (fromUserToggle && isAnalyticsEnabled && !anyGaChecked) {
+      gaInputs.forEach(function(input) {
+        input.checked = true;
+      });
+    }
   }
 }
 

@@ -56,7 +56,7 @@ from .settings import (
     validate_integer_setting,
     validate_label_list,
 )
-from .auth import generate_password_token, send_password_reset_email
+from .auth import generate_password_token, send_password_reset_email, send_welcome_service_email
 from .azure_ai import FEATURE_REQUIREMENTS, service_status
 from .validators import is_valid_email
 
@@ -111,13 +111,22 @@ def admin_required(view):
 @admin_required
 def member_list():
     devices = GowaDevice.query.order_by(GowaDevice.name).all()
+    ga_properties = GoogleAnalyticsProperty.query.filter_by(is_active=True).order_by(GoogleAnalyticsProperty.display_name.asc()).all()
     if request.method == "POST":
         name = request.form.get("name", "").strip()
         email = request.form.get("email", "").strip().lower()
+        password_mode = request.form.get("password_mode", "invite").strip().lower()
+        direct_pwd = request.form.get("password", "")
+        confirm_pwd = request.form.get("confirm_password", "")
+
         if not name or not is_valid_email(email):
             flash("Enter a name and valid email address.", "error")
         elif Member.query.filter_by(email=email).first():
             flash("That email address is already registered.", "error")
+        elif password_mode == "direct" and len(direct_pwd) < 12:
+            flash("Password must be at least 12 characters long.", "error")
+        elif password_mode == "direct" and direct_pwd != confirm_pwd:
+            flash("Passwords do not match.", "error")
         else:
             is_admin = bool(request.form.get("is_admin"))
             is_pm = bool(request.form.get("is_pm")) or is_admin
@@ -130,10 +139,14 @@ def member_list():
                 is_admin=is_admin,
                 is_pm=is_pm,
                 can_bulk_email="bulk_email" in requested_features,
-                must_set_password=True,
+                must_set_password=(password_mode != "direct"),
                 password_hash="!UNSET!",
             )
-            token = generate_password_token(member)
+            token = None
+            if password_mode == "direct":
+                member.set_password(direct_pwd)
+            else:
+                token = generate_password_token(member)
             db.session.add(member)
             db.session.flush()
             sync_member_features(member, requested_features, granted_by_id=current_user.id)
@@ -143,9 +156,19 @@ def member_list():
                     db.session.add(
                         GowaDeviceAccess(device_id=device_id, member_id=member.id, granted_by_id=current_user.id)
                     )
+            if "analytics" in requested_features:
+                new_ga_prop_ids = set(request.form.getlist("ga_property_ids", type=int))
+                if new_ga_prop_ids:
+                    for prop in GoogleAnalyticsProperty.query.filter(GoogleAnalyticsProperty.id.in_(new_ga_prop_ids)).all():
+                        if member not in prop.authorized_members:
+                            prop.authorized_members.append(member)
             db.session.commit()
-            send_password_reset_email(member, token, is_welcome=True)
-            flash(f"Member account created for '{member.name}'. A welcome magic link has been emailed to {member.email} to set their password.", "success")
+            if password_mode == "direct":
+                send_welcome_service_email(member)
+                flash(f"Member account created for '{member.name}'. A welcome email with the service link has been sent to {member.email}.", "success")
+            else:
+                send_password_reset_email(member, token, is_welcome=True)
+                flash(f"Member account created for '{member.name}'. A welcome magic link has been emailed to {member.email} to set their password.", "success")
             return redirect(url_for("admin.member_list"))
     members = Member.query.order_by(Member.name).all()
     # One grouped query for the whole page: N+1 grants lookups would fire on a
@@ -161,6 +184,7 @@ def member_list():
         member_features=member_features,
         feature_cards=_feature_cards(),
         devices=devices,
+        ga_properties=ga_properties,
     )
 
 
@@ -190,8 +214,10 @@ def member_edit(member_id):
     member = db.get_or_404(Member, member_id)
     devices = GowaDevice.query.order_by(GowaDevice.name).all()
     servers = get_accessible_servers_for_user(current_user)
+    ga_properties = GoogleAnalyticsProperty.query.filter_by(is_active=True).order_by(GoogleAnalyticsProperty.display_name.asc()).all()
     current_device_ids = {a.device_id for a in GowaDeviceAccess.query.filter_by(member_id=member.id).all()}
     current_server_ids = {a.server_id for a in ServerAccess.query.filter_by(member_id=member.id).all()}
+    current_ga_property_ids = {p.id for p in member.authorized_ga_properties.all()}
     current_feature_ids = {
         row.feature_key
         for row in db.session.scalars(
@@ -272,6 +298,20 @@ def member_edit(member_id):
                 ServerAccess(server_id=server_id, member_id=member.id, granted_by_id=current_user.id, can_view=True)
             )
 
+        # Update Google Analytics property access: if Analytics is explicitly unchecked, revoke all property grants
+        if features_present and "analytics" not in requested_features:
+            new_ga_prop_ids = set()
+        else:
+            new_ga_prop_ids = set(request.form.getlist("ga_property_ids", type=int))
+
+        for prop in ga_properties:
+            if prop.id in new_ga_prop_ids:
+                if member not in prop.authorized_members:
+                    prop.authorized_members.append(member)
+            else:
+                if member in prop.authorized_members:
+                    prop.authorized_members.remove(member)
+
         db.session.commit()
         flash("Member updated.", "success")
         return redirect(url_for("admin.member_list"))
@@ -280,8 +320,10 @@ def member_edit(member_id):
         member=member,
         devices=devices,
         servers=servers,
+        ga_properties=ga_properties,
         current_device_ids=current_device_ids,
         current_server_ids=current_server_ids,
+        current_ga_property_ids=current_ga_property_ids,
         current_feature_ids=current_feature_ids,
         feature_cards=_feature_cards(),
     )

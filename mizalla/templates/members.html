@@ -127,7 +127,7 @@
     <div style="background: #f8fafc; border: 1px solid var(--line, #e2e8f0); border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1.25rem; font-size: 0.85rem; color: #475569;">
       <div style="display: flex; align-items: flex-start; gap: 0.5rem;">
         <i data-lucide="mail-check" class="icon-green" style="width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px;"></i>
-        <span>A single-use <strong>Welcome Magic Link</strong> will be sent to the registered email address. The user will choose their password upon first login.</span>
+        <span id="create-onboarding-banner-text">A single-use <strong>Welcome Magic Link</strong> will be sent to the registered email address. The user will choose their password upon first login.</span>
       </div>
     </div>
 
@@ -137,6 +137,39 @@
       <label>Email<input type="email" name="email" maxlength="254" required placeholder="name@qnl.qa"></label>
       <label>Designation<input name="designation" maxlength="120" placeholder="e.g. Systems Librarian"></label>
       <label>Department / organization<input name="department_organization" maxlength="160" placeholder="e.g. Digital Systems"></label>
+
+      <fieldset class="checkbox-group" style="margin: 0.25rem 0 0.75rem; padding: 0.65rem 0.85rem; border: 1px solid var(--line); border-radius: 6px;">
+        <legend style="font-size: 0.78rem; font-weight: 700; color: var(--muted); padding: 0 0.35rem;">Password Setup</legend>
+        <div style="display: flex; flex-direction: column; gap: 0.4rem;">
+          <label class="checkbox-inline" style="margin: 0; font-size: 0.86rem;">
+            <input type="radio" name="password_mode" value="invite" checked onchange="toggleCreatePasswordMode()">
+            <span>Send invitation link <span class="muted">(user sets password via 24h email link)</span></span>
+          </label>
+          <label class="checkbox-inline" style="margin: 0; font-size: 0.86rem;">
+            <input type="radio" name="password_mode" value="direct" id="rb-password-direct" onchange="toggleCreatePasswordMode()">
+            <span>Set password directly <span class="muted">(skip invitation link; send welcome email with service link)</span></span>
+          </label>
+        </div>
+
+        <div id="create-direct-password-fields" style="display: none; margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px dashed var(--line); flex-direction: column; gap: 0.65rem;">
+          <label>Password (min. 12 characters)
+            <div class="password-input-wrapper">
+              <input type="password" name="password" id="create-password-input" minlength="12" autocomplete="new-password" placeholder="Enter at least 12 characters">
+              <button type="button" class="password-toggle-btn" aria-label="Show password" tabindex="-1">
+                <i data-lucide="eye" class="icon-green"></i>
+              </button>
+            </div>
+          </label>
+          <label>Confirm Password
+            <div class="password-input-wrapper">
+              <input type="password" name="confirm_password" id="create-confirm-password-input" minlength="12" autocomplete="new-password" placeholder="Re-type password">
+              <button type="button" class="password-toggle-btn" aria-label="Show password" tabindex="-1">
+                <i data-lucide="eye" class="icon-green"></i>
+              </button>
+            </div>
+          </label>
+        </div>
+      </fieldset>
       
       <label class="checkbox-inline" style="margin-bottom: 0.5rem;">
         <input type="checkbox" name="is_admin" value="1" id="create-is-admin-cb" onchange="toggleAdminCreate(this)">
@@ -183,6 +216,33 @@
                     </div>
                   {% else %}
                     <p class="muted" style="font-size: 0.82rem; margin: 0;">No registered devices available yet. Register devices under <strong>WhatsApp Service</strong> in System Settings.</p>
+                  {% endif %}
+                </fieldset>
+              </div>
+            {% elif card.key == 'analytics' %}
+              <div class="feature-item-wrap" style="grid-column: 1 / -1;">
+                <label class="checkbox-row">
+                  <input type="checkbox" name="feature_ids" value="analytics" id="cb-analytics-create" onchange="toggleAnalyticsPropertiesCreate(this)">
+                  <span>{{ card.label }}</span>
+                  <p class="checkbox-note">{{ card.note }}</p>
+                  {% if not card.configured %}
+                  <span class="pm-tag">not configured: {{ card.missing | join(', ') }}</span>
+                  {% endif %}
+                </label>
+                <fieldset id="analytics-properties-fieldset-create" class="checkbox-group" style="margin: 0.5rem 0 0.5rem 1.5rem; padding: 0.75rem 1rem; border: 1px solid var(--line); border-radius: 6px; background: rgba(0,0,0,0.01);" disabled>
+                  <legend style="font-size: 0.75rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; padding: 0 0.4rem;">Google Analytics Properties</legend>
+                  <p class="muted" style="font-size: 0.8rem; margin: 0 0 0.5rem;">Select which Google Analytics properties this member may view.</p>
+                  {% if ga_properties %}
+                    <div class="checkbox-grid" style="grid-template-columns: 1fr;">
+                      {% for prop in ga_properties %}
+                      <label class="checkbox-row">
+                        <input type="checkbox" name="ga_property_ids" value="{{ prop.id }}" class="ga-prop-create-cb">
+                        <span>{{ prop.friendly_label }} <span class="muted">({{ prop.property_id }})</span></span>
+                      </label>
+                      {% endfor %}
+                    </div>
+                  {% else %}
+                    <p class="muted" style="font-size: 0.82rem; margin: 0;">No Google Analytics properties configured yet.</p>
                   {% endif %}
                 </fieldset>
               </div>
@@ -237,6 +297,47 @@ function toggleWhatsappDevicesCreate(cb) {
     checkboxes.forEach(function(deviceCb) {
       deviceCb.checked = false;
     });
+  }
+}
+
+function toggleAnalyticsPropertiesCreate(cb) {
+  var fieldset = document.getElementById('analytics-properties-fieldset-create');
+  if (!fieldset) return;
+  if (cb.checked) {
+    fieldset.removeAttribute('disabled');
+    var boxes = fieldset.querySelectorAll('input.ga-prop-create-cb');
+    var anyChecked = Array.prototype.some.call(boxes, function(b) { return b.checked; });
+    if (!anyChecked) {
+      boxes.forEach(function(b) { b.checked = true; });
+    }
+  } else {
+    fieldset.setAttribute('disabled', 'disabled');
+    fieldset.querySelectorAll('input.ga-prop-create-cb').forEach(function(b) {
+      b.checked = false;
+    });
+  }
+}
+
+function toggleCreatePasswordMode() {
+  var directRb = document.getElementById('rb-password-direct');
+  var isDirect = directRb && directRb.checked;
+  var fields = document.getElementById('create-direct-password-fields');
+  var pwdInput = document.getElementById('create-password-input');
+  var confirmInput = document.getElementById('create-confirm-password-input');
+  var bannerText = document.getElementById('create-onboarding-banner-text');
+
+  if (fields) {
+    fields.style.display = isDirect ? 'flex' : 'none';
+  }
+  if (pwdInput) pwdInput.required = isDirect;
+  if (confirmInput) confirmInput.required = isDirect;
+  if (bannerText) {
+    bannerText.innerHTML = isDirect
+      ? 'A <strong>Welcome Email</strong> with a link to the Mizalla login page will be sent to the registered email address (no invitation link).'
+      : 'A single-use <strong>Welcome Magic Link</strong> will be sent to the registered email address. The user will choose their password upon first login.';
+  }
+  if (window.lucide) {
+    lucide.createIcons();
   }
 }
 document.addEventListener('DOMContentLoaded', function() {
