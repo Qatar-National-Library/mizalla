@@ -455,3 +455,226 @@ def test_pdf_alignment_modes_execution():
         res_doc_ar.close()
 
 
+
+
+def test_substitute_pdf_preserves_content_stream_baseline():
+    """Verify replaced content-stream text keeps the original placeholder baseline."""
+    import pymupdf as fitz
+
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=400)
+    page.insert_text((150, 160), "We are pleased to present this certificate to", fontsize=12)
+    page.insert_text((150, 200), "@@Name@@", fontsize=29)
+    page.insert_text((150, 240), "in recognition of your participation", fontsize=12)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    orig_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    orig_spans = [
+        s
+        for b in orig_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    orig_name_y = next(s["origin"][1] for s in orig_spans if "@@Name@@" in s["text"])
+    orig_doc.close()
+
+    for replacement in ("Abid Ahmed", "عائشة نور"):
+        out_bytes = substitute_pdf(pdf_bytes, {"Name": replacement})
+        res_doc = fitz.open(stream=out_bytes, filetype="pdf")
+        res_spans = [
+            s
+            for b in res_doc[0].get_text("dict")["blocks"]
+            if b["type"] == 0
+            for l in b["lines"]
+            for s in l["spans"]
+        ]
+        replaced_y = next(
+            s["origin"][1]
+            for s in res_spans
+            if "pleased" not in s["text"] and "recognition" not in s["text"] and s["text"].strip()
+        )
+        assert abs(replaced_y - orig_name_y) <= 0.5
+        res_doc.close()
+
+
+def test_substitute_pdf_preserves_acroform_widget_baseline():
+    """Verify replaced AcroForm widget text keeps the original widget text baseline."""
+    import pymupdf as fitz
+
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=400)
+    widget = fitz.Widget()
+    widget.rect = fitz.Rect(150, 180, 450, 225)
+    widget.field_name = "NameField"
+    widget.field_value = "@@Name@@"
+    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    widget.text_fontsize = 29.0
+    page.add_widget(widget)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    orig_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    orig_spans = [
+        s
+        for b in orig_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    orig_widget_y = next(s["origin"][1] for s in orig_spans if "@@Name@@" in s["text"])
+    orig_doc.close()
+
+    out_bytes = substitute_pdf(pdf_bytes, {"Name": "Abid Ahmed"})
+    res_doc = fitz.open(stream=out_bytes, filetype="pdf")
+    assert len(list(res_doc[0].widgets())) == 0
+    res_spans = [
+        s
+        for b in res_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    replaced_y = next(s["origin"][1] for s in res_spans if "Abid Ahmed" in s["text"])
+    assert abs(replaced_y - orig_widget_y) <= 0.5
+    res_doc.close()
+
+
+def test_substitute_pdf_preserves_embedded_ttf_font():
+    """Verify Tier 1: embedded TTF font in PDF is preserved when it covers the replacement text."""
+    import pymupdf as fitz
+    import pytest
+    from mizalla.shared import get_font_path
+
+    font_path = get_font_path(language="en")
+    if not font_path:
+        pytest.skip("No English TTF font available on system")
+
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=400)
+    page.insert_font(fontname="F0", fontfile=font_path)
+    page.insert_text((150, 200), "@@Name@@", fontname="F0", fontsize=24)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    orig_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    orig_spans = [
+        s
+        for b in orig_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    orig_span = next(s for s in orig_spans if "@@Name@@" in s["text"])
+    orig_y = orig_span["origin"][1]
+    orig_doc.close()
+
+    out_bytes = substitute_pdf(pdf_bytes, {"Name": "Abid Ahmed"})
+    res_doc = fitz.open(stream=out_bytes, filetype="pdf")
+    res_spans = [
+        s
+        for b in res_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    rep_span = next(s for s in res_spans if "Abid Ahmed" in s["text"].replace("\xa0", " "))
+    assert rep_span["font"] != "NimbusSans-Regular"
+    assert abs(rep_span["origin"][1] - orig_y) <= 0.5
+    res_doc.close()
+
+
+def test_substitute_pdf_preserves_system_font_for_acroform_widget():
+    """Verify Tier 2: AcroForm widget using an installed system font preserves that font."""
+    from pathlib import Path
+    import pymupdf as fitz
+    import pytest
+
+    target_font = None
+    for candidate_name, candidate_path in (
+        ("Calibri", Path("C:/Windows/Fonts/calibri.ttf")),
+        ("Arial", Path("C:/Windows/Fonts/arial.ttf")),
+    ):
+        if candidate_path.is_file():
+            target_font = candidate_name
+            break
+    if not target_font:
+        pytest.skip("Neither Calibri nor Arial TTF found in C:/Windows/Fonts")
+
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=400)
+    widget = fitz.Widget()
+    widget.rect = fitz.Rect(150, 180, 450, 225)
+    widget.field_name = "NameField"
+    widget.field_value = "@@Name@@"
+    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    widget.text_font = target_font
+    widget.text_fontsize = 24.0
+    page.add_widget(widget)
+    added_widget = next(page.widgets())
+    doc.xref_set_key(added_widget.xref, "DA", f"(/{target_font} 24 Tf 0 0 0 rg)")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    orig_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    orig_spans = [
+        s
+        for b in orig_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    orig_y = next(s["origin"][1] for s in orig_spans if "@@Name@@" in s["text"])
+    orig_doc.close()
+
+    out_bytes = substitute_pdf(pdf_bytes, {"Name": "Abid Ahmed"})
+    res_doc = fitz.open(stream=out_bytes, filetype="pdf")
+    assert len(list(res_doc[0].widgets())) == 0
+    res_spans = [
+        s
+        for b in res_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    rep_span = next(s for s in res_spans if "Abid Ahmed" in s["text"].replace("\xa0", " "))
+    assert target_font.lower() in rep_span["font"].lower()
+    assert rep_span["font"] != "NimbusSans-Regular"
+    assert abs(rep_span["origin"][1] - orig_y) <= 0.5
+    res_doc.close()
+
+
+def test_substitute_pdf_arabic_fallback_when_font_lacks_arabic_glyphs():
+    """Verify Tier 3 fallback renders Arabic cleanly when placeholder font lacks Arabic glyphs."""
+    import pymupdf as fitz
+
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=400)
+    page.insert_text((150, 200), "@@Name@@", fontname="helv", fontsize=24)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    orig_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    orig_spans = [
+        s
+        for b in orig_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    orig_y = next(s["origin"][1] for s in orig_spans if "@@Name@@" in s["text"])
+    orig_doc.close()
+
+    out_bytes = substitute_pdf(pdf_bytes, {"Name": "عائشة نور"})
+    res_doc = fitz.open(stream=out_bytes, filetype="pdf")
+    res_spans = [
+        s
+        for b in res_doc[0].get_text("dict")["blocks"]
+        if b["type"] == 0
+        for l in b["lines"]
+        for s in l["spans"]
+    ]
+    rep_span = next(s for s in res_spans if s["text"].strip())
+    assert abs(rep_span["origin"][1] - orig_y) <= 0.5
+    res_doc.close()

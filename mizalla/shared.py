@@ -349,7 +349,243 @@ def _find_placeholder_font_info(page, full_match, var_name):
         return None
 
 
-def _resolve_replacement_style(val, font_info, align_mode="center", is_arabic=None):
+_FONT_STYLE_SUFFIX_RE = re.compile(
+    r"(?:regular|bolditalic|bold|italic|oblique|psmt|mt|std|pro|roman|medium|light|semibold|extrabold|black|heavy)+$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_font_token(name: str) -> str:
+    """Normalize a PDF/system font name for matching."""
+    if not name:
+        return ""
+    cleaned = name.split("+", 1)[-1] if "+" in name else name
+    cleaned = cleaned.lstrip("*")
+    cleaned = re.sub(r"-Identity-H$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"-\d+$", "", cleaned)
+    return re.sub(r"[^a-z0-9]", "", cleaned.lower())
+
+
+def _font_covers_text(font_source: str | bytes, text: str) -> bool:
+    """Return True if the TTF/OTF font contains glyphs for all non-whitespace chars in text."""
+    if not text:
+        return True
+    try:
+        from fontTools.ttLib import TTFont
+
+        src = font_source if isinstance(font_source, str) else io.BytesIO(font_source)
+        with TTFont(src, fontNumber=0) as font:
+            cmap = font.getBestCmap()
+            if not cmap:
+                return False
+            for ch in text:
+                if ch.isspace() or ch in BIDI_BOM_CHARS or ord(ch) < 0x20:
+                    continue
+                if ord(ch) not in cmap:
+                    return False
+            return True
+    except Exception:
+        return False
+
+
+@functools.lru_cache(maxsize=1024)
+def _read_font_name_tokens(font_path: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Read normalized (all_names, family_names) tokens from a TTF/OTF file."""
+    from pathlib import Path
+
+    all_names = set()
+    family_names = set()
+    stem_norm = _normalize_font_token(Path(font_path).stem)
+    if stem_norm:
+        all_names.add(stem_norm)
+    try:
+        from fontTools.ttLib import TTFont
+
+        with TTFont(font_path, fontNumber=0, lazy=True) as font:
+            name_table = font.get("name")
+            if name_table:
+                for rec in name_table.names:
+                    if rec.nameID in (1, 4, 6, 16):
+                        try:
+                            val = rec.toUnicode()
+                        except Exception:
+                            continue
+                        tok = _normalize_font_token(val)
+                        if tok:
+                            all_names.add(tok)
+                            if rec.nameID in (1, 16):
+                                family_names.add(tok)
+    except Exception:
+        pass
+    return tuple(sorted(all_names)), tuple(sorted(family_names))
+
+
+@functools.lru_cache(maxsize=1)
+def _get_os_font_files() -> tuple[str, ...]:
+    """Discover TTF/OTF font files in standard OS font directories."""
+    from pathlib import Path
+
+    win_dirs = [
+        Path("C:/Windows/Fonts"),
+        Path.home() / "AppData/Local/Microsoft/Windows/Fonts",
+    ]
+    unix_dirs = [
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+        Path.home() / ".local/share/fonts",
+        Path("/Library/Fonts"),
+        Path("/System/Library/Fonts"),
+        Path.home() / "Library/Fonts",
+    ]
+    exts = {".ttf", ".otf"}
+    found = []
+    seen = set()
+
+    for d in win_dirs:
+        if d.is_dir():
+            try:
+                for p in d.iterdir():
+                    if p.is_file() and p.suffix.lower() in exts:
+                        sp = str(p)
+                        if sp not in seen:
+                            seen.add(sp)
+                            found.append(sp)
+            except Exception:
+                pass
+
+    for d in unix_dirs:
+        if d.is_dir():
+            try:
+                for p in d.rglob("*"):
+                    if p.is_file() and p.suffix.lower() in exts:
+                        sp = str(p)
+                        if sp not in seen:
+                            seen.add(sp)
+                            found.append(sp)
+            except Exception:
+                pass
+
+    return tuple(found)
+
+
+def _collect_embedded_pdf_fonts(doc) -> dict[str, tuple[bytes, str]]:
+    """Extract embedded TTF/OTF font streams from a PyMuPDF document keyed by normalized name."""
+    embedded: dict[str, tuple[bytes, str]] = {}
+    try:
+        for xref in range(1, doc.xref_length()):
+            try:
+                if doc.xref_get_key(xref, "Type") != ("name", "/Font"):
+                    continue
+                basename, ext, _, content = doc.extract_font(xref)
+                if ext in ("ttf", "otf") and content and basename:
+                    key = _normalize_font_token(basename)
+                    if key and (key not in embedded or len(content) > len(embedded[key][0])):
+                        embedded[key] = (content, ext)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return embedded
+
+
+def _find_system_font_for_name(
+    raw_font_name: str,
+    text: str,
+    is_bold: bool = False,
+    is_italic: bool = False,
+) -> str | None:
+    """Find a configured or OS font file matching raw_font_name that covers text."""
+    from pathlib import Path
+
+    exact_norm = _normalize_font_token(raw_font_name)
+    if not exact_norm:
+        return None
+
+    base_raw = _FONT_STYLE_SUFFIX_RE.sub("", raw_font_name.split("+", 1)[-1].lstrip("*"))
+    base_norm = _normalize_font_token(base_raw)
+
+    candidates = []
+    seen = set()
+    for p_str in get_font_paths_list():
+        p = Path(p_str)
+        if p.is_file() and p.suffix.lower() in {".ttf", ".otf"}:
+            sp = str(p)
+            if sp not in seen:
+                seen.add(sp)
+                candidates.append(sp)
+    for sp in _get_os_font_files():
+        if sp not in seen:
+            seen.add(sp)
+            candidates.append(sp)
+
+    # Pass 1: exact normalized font name match
+    for path in candidates:
+        all_names, _ = _read_font_name_tokens(path)
+        if exact_norm in all_names and _font_covers_text(path, text):
+            return path
+
+    # Pass 2: family + style match
+    if base_norm:
+        scored = []
+        for path in candidates:
+            all_names, family_names = _read_font_name_tokens(path)
+            stem_norm = _normalize_font_token(Path(path).stem)
+            if (
+                base_norm in family_names
+                or base_norm in all_names
+                or (len(base_norm) >= 4 and stem_norm.startswith(base_norm))
+            ):
+                joined = " ".join(all_names)
+                cand_bold = "bold" in joined or stem_norm.endswith(("bd", "b", "bold"))
+                cand_italic = "italic" in joined or "oblique" in joined or stem_norm.endswith(("i", "bi", "it"))
+                score = (2 if cand_bold == is_bold else 0) + (2 if cand_italic == is_italic else 0)
+                if base_norm in family_names:
+                    score += 1
+                scored.append((score, path))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        for _, path in scored:
+            if _font_covers_text(path, text):
+                return path
+
+    return None
+
+
+def _resolve_preserved_font(
+    embedded_fonts: dict[str, tuple[bytes, str]],
+    font_info: dict | None,
+    text: str,
+) -> tuple[bytes, str] | None:
+    """Resolve the original font bytes (Tier 1: embedded PDF, Tier 2: configured/OS font)."""
+    from pathlib import Path
+
+    raw_font = (font_info or {}).get("font_raw", "")
+    if not raw_font or not text:
+        return None
+
+    key = _normalize_font_token(raw_font)
+    if key and key in embedded_fonts:
+        font_bytes, ext = embedded_fonts[key]
+        if _font_covers_text(font_bytes, text):
+            return font_bytes, ext
+
+    sys_path = _find_system_font_for_name(
+        raw_font,
+        text,
+        is_bold=bool((font_info or {}).get("is_bold")),
+        is_italic=bool((font_info or {}).get("is_italic")),
+    )
+    if sys_path:
+        try:
+            p = Path(sys_path)
+            return p.read_bytes(), p.suffix.lstrip(".").lower()
+        except Exception:
+            return None
+
+    return None
+
+
+def _resolve_replacement_style(val, font_info, align_mode="center", is_arabic=None, custom_font_filename=None):
     """Resolve CSS font-family, weight, style, decoration, and text-align for HTMLBox replacement."""
     if is_arabic is None:
         is_arabic = is_rtl(val)
@@ -430,8 +666,20 @@ def _resolve_replacement_style(val, font_info, align_mode="center", is_arabic=No
     else:
         css_align = "center"
 
+    font_face_rule = ""
+    if custom_font_filename:
+        font_face_rule = (
+            f"@font-face{{"
+            f"font-family:'MizallaPreserved';"
+            f"src:url('{custom_font_filename}');"
+            f"font-weight:{font_weight};"
+            f"font-style:{font_style};"
+            f"}}"
+        )
+        font_family = f"'MizallaPreserved', {font_family}"
+
     style = (
-        f"<style>div{{"
+        f"<style>{font_face_rule}div{{"
         f"font-family:{font_family};"
         f"font-weight:{font_weight};"
         f"font-style:{font_style};"
@@ -579,6 +827,63 @@ def _cluster_rects_by_line(rects, line_tolerance=5.0):
     return groups
 
 
+def _htmlbox_baseline_offset(font_size: float) -> float:
+    """Return the vertical offset from rect.y0 to the first-line baseline in insert_htmlbox.
+
+    PyMuPDF's insert_htmlbox with ``margin:0;padding:0;line-height:1;`` places
+    the first-line text baseline at ``rect.y0 + 0.8 * font_size + 1.0``.
+    """
+    return 0.8 * float(font_size) + 1.0
+
+
+def _find_baseline_for_rect(
+    page_text_dict: dict,
+    target_rect,
+    preferred_text: str | None = None,
+) -> float | None:
+    """Find the original text baseline (origin.y) for spans inside target_rect."""
+    if not page_text_dict or target_rect is None:
+        return None
+
+    pref_lower = preferred_text.strip().lower() if preferred_text else ""
+    preferred_matches = []
+    all_matches = []
+
+    for block in page_text_dict.get("blocks", []):
+        if block.get("type", 0) != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                span_text = span.get("text", "")
+                if not span_text or not span_text.strip():
+                    continue
+                sb = span.get("bbox")
+                origin = span.get("origin")
+                if not sb or not origin:
+                    continue
+                cx = (sb[0] + sb[2]) / 2.0
+                cy = (sb[1] + sb[3]) / 2.0
+                if (
+                    target_rect.x0 - 2.0 <= cx <= target_rect.x1 + 2.0
+                    and target_rect.y0 - 2.0 <= cy <= target_rect.y1 + 2.0
+                ):
+                    all_matches.append(span)
+                    if pref_lower and (pref_lower in span_text.lower() or "@@" in span_text):
+                        preferred_matches.append(span)
+
+    candidates = preferred_matches or all_matches
+    if not candidates:
+        return None
+
+    min_origin_y = min(float(s["origin"][1]) for s in candidates)
+    top_line_ys = [
+        float(s["origin"][1])
+        for s in candidates
+        if abs(float(s["origin"][1]) - min_origin_y) <= 2.0
+    ]
+    return sum(top_line_ys) / len(top_line_ys)
+
+
 def substitute_pdf(pdf_bytes, row_data, lock_pdf=None, owner_password=None, pdf_alignment=None):
     """Replace @@ COLUMN NAME @@ placeholders in PDF streams using PyMuPDF/FPDF2 for complex scripts."""
     try:
@@ -615,170 +920,244 @@ def substitute_pdf(pdf_bytes, row_data, lock_pdf=None, owner_password=None, pdf_
 
         # Try PyMuPDF (fitz) first for searching, transparent redaction, and direct text insertion
         try:
+            import hashlib
+            import tempfile
+            from pathlib import Path
             import pymupdf as fitz
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             fitz_modified = False
+            embedded_fonts = _collect_embedded_pdf_fonts(doc)
 
-            for page in doc:
-                # 1. First, check and handle any interactive Form Field Widgets (AcroForm annotations).
-                # Form field widgets are not cleared by page.apply_redactions(), causing the original
-                # placeholder to persist alongside the replacement text. We delete matching widgets
-                # and render the replacement text directly into the page content stream.
-                try:
-                    for w in list(page.widgets()):
-                        val_str = (w.field_value or "")
-                        name_str = (w.field_name or "")
-                        has_template = bool(TEMPLATE_PATTERN.search(val_str) or TEMPLATE_PATTERN.search(name_str))
+            with tempfile.TemporaryDirectory() as font_tmp_dir:
+                written_fonts: dict[str, str] = {}
+                font_counter = 0
 
-                        name_match_col = None
-                        if not has_template and not val_str.strip() and name_str:
-                            clean_n = name_str.strip().strip(BIDI_BOM_CHARS).strip().lower()
-                            if clean_n in row_data_lower:
-                                name_match_col = clean_n
+                def _stage_preserved_font(f_info, target_text):
+                    nonlocal font_counter
+                    preserved = _resolve_preserved_font(embedded_fonts, f_info, target_text)
+                    if not preserved:
+                        return None
+                    font_bytes, ext = preserved
+                    digest = hashlib.sha256(font_bytes).hexdigest()
+                    if digest not in written_fonts:
+                        fname = f"font_{font_counter}.{ext}"
+                        font_counter += 1
+                        (Path(font_tmp_dir) / fname).write_bytes(font_bytes)
+                        written_fonts[digest] = fname
+                    return written_fonts[digest]
 
-                        if has_template or name_match_col:
-                            if name_match_col:
-                                replacement = str(row_data_lower.get(name_match_col, ""))
-                            else:
-                                def _w_repl(m):
-                                    rn = m.group(1)
-                                    cn = (rn or "").strip().strip(BIDI_BOM_CHARS).strip().lower()
-                                    return str(row_data_lower.get(cn, m.group(0)))
-                                if TEMPLATE_PATTERN.search(val_str):
-                                    replacement = TEMPLATE_PATTERN.sub(_w_repl, val_str)
+                for page in doc:
+                    try:
+                        page_text_dict = page.get_text("dict")
+                    except Exception:
+                        page_text_dict = {}
+
+                    # 1. First, check and handle any interactive Form Field Widgets (AcroForm annotations).
+                    # Form field widgets are not cleared by page.apply_redactions(), causing the original
+                    # placeholder to persist alongside the replacement text. We delete matching widgets
+                    # and render the replacement text directly into the page content stream.
+                    try:
+                        for w in list(page.widgets()):
+                            val_str = (w.field_value or "")
+                            name_str = (w.field_name or "")
+                            has_template = bool(TEMPLATE_PATTERN.search(val_str) or TEMPLATE_PATTERN.search(name_str))
+
+                            name_match_col = None
+                            if not has_template and not val_str.strip() and name_str:
+                                clean_n = name_str.strip().strip(BIDI_BOM_CHARS).strip().lower()
+                                if clean_n in row_data_lower:
+                                    name_match_col = clean_n
+
+                            if has_template or name_match_col:
+                                if name_match_col:
+                                    replacement = str(row_data_lower.get(name_match_col, ""))
                                 else:
-                                    replacement = TEMPLATE_PATTERN.sub(_w_repl, name_str)
+                                    def _w_repl(m):
+                                        rn = m.group(1)
+                                        cn = (rn or "").strip().strip(BIDI_BOM_CHARS).strip().lower()
+                                        return str(row_data_lower.get(cn, m.group(0)))
+                                    if TEMPLATE_PATTERN.search(val_str):
+                                        replacement = TEMPLATE_PATTERN.sub(_w_repl, val_str)
+                                    else:
+                                        replacement = TEMPLATE_PATTERN.sub(_w_repl, name_str)
 
-                            r = w.rect
-                            font_size = float(w.text_fontsize) if (w.text_fontsize and w.text_fontsize > 0) else 14.0
+                                r = w.rect
+                                font_size = float(w.text_fontsize) if (w.text_fontsize and w.text_fontsize > 0) else 14.0
 
-                            # Determine font color
-                            tc = w.text_color
-                            if isinstance(tc, (list, tuple)) and len(tc) == 3:
-                                color_to_use = (float(tc[0]), float(tc[1]), float(tc[2]))
-                            elif isinstance(tc, (list, tuple)) and len(tc) == 1:
-                                color_to_use = (float(tc[0]), float(tc[0]), float(tc[0]))
-                            else:
-                                color_to_use = (0.0, 0.0, 0.0)
+                                # Determine font color
+                                tc = w.text_color
+                                if isinstance(tc, (list, tuple)) and len(tc) == 3:
+                                    color_to_use = (float(tc[0]), float(tc[1]), float(tc[2]))
+                                elif isinstance(tc, (list, tuple)) and len(tc) == 1:
+                                    color_to_use = (float(tc[0]), float(tc[0]), float(tc[0]))
+                                else:
+                                    color_to_use = (0.0, 0.0, 0.0)
 
-                            w_font_name = str(w.text_font or "")
-                            clean_w_font = w_font_name.lower()
-                            w_font_info = {
-                                "fontsize": font_size,
-                                "color": color_to_use,
-                                "font_raw": w_font_name,
-                                "is_bold": "bold" in clean_w_font,
-                                "is_italic": "italic" in clean_w_font or "oblique" in clean_w_font,
-                                "is_serif": "times" in clean_w_font or "serif" in clean_w_font or "roman" in clean_w_font,
-                                "is_mono": "courier" in clean_w_font or "mono" in clean_w_font,
-                                "is_underline": False,
-                            }
-                            arabic = is_rtl(replacement)
-                            style_data = _resolve_replacement_style(replacement, w_font_info, align_mode=align_mode, is_arabic=arabic)
-                            html_text = style_data["style"] + f"<div>{replacement}</div>"
-                            css_align = style_data["css_align"]
-                            pos_y = r.y0 - (font_size * 0.15)
-                            box_height = font_size * 3
+                                w_font_name = str(w.text_font or "")
+                                clean_w_font = w_font_name.lower()
+                                w_font_info = {
+                                    "fontsize": font_size,
+                                    "color": color_to_use,
+                                    "font_raw": w_font_name,
+                                    "is_bold": "bold" in clean_w_font,
+                                    "is_italic": "italic" in clean_w_font or "oblique" in clean_w_font,
+                                    "is_serif": "times" in clean_w_font or "serif" in clean_w_font or "roman" in clean_w_font,
+                                    "is_mono": "courier" in clean_w_font or "mono" in clean_w_font,
+                                    "is_underline": False,
+                                }
+                                arabic = is_rtl(replacement)
+                                custom_font_file = _stage_preserved_font(w_font_info, replacement) if replacement else None
+                                style_data = _resolve_replacement_style(
+                                    replacement,
+                                    w_font_info,
+                                    align_mode=align_mode,
+                                    is_arabic=arabic,
+                                    custom_font_filename=custom_font_file,
+                                )
+                                html_text = style_data["style"] + f"<div>{replacement}</div>"
+                                css_align = style_data["css_align"]
+                                target_baseline_y = _find_baseline_for_rect(
+                                    page_text_dict,
+                                    r,
+                                    preferred_text=val_str or name_str,
+                                )
+                                if target_baseline_y is not None:
+                                    pos_y = max(0.0, target_baseline_y - _htmlbox_baseline_offset(font_size))
+                                elif r.height <= font_size * 2.5:
+                                    target_baseline_y = ((r.y0 + r.y1) / 2.0) + (0.33 * font_size)
+                                    pos_y = max(0.0, target_baseline_y - _htmlbox_baseline_offset(font_size))
+                                else:
+                                    pos_y = max(0.0, r.y0)
+                                box_height = max(font_size * 3, r.height * 2)
 
-                            if css_align == "right":
-                                rect_html = fitz.Rect(r.x0, pos_y, r.x1, pos_y + box_height)
-                            elif css_align == "left":
-                                rect_html = fitz.Rect(r.x0, pos_y, r.x1, pos_y + box_height)
-                            else:  # center
-                                rect_html = fitz.Rect(r.x0, pos_y, r.x1, pos_y + box_height)
+                                if css_align == "right":
+                                    rect_html = fitz.Rect(r.x0, pos_y, r.x1, pos_y + box_height)
+                                elif css_align == "left":
+                                    rect_html = fitz.Rect(r.x0, pos_y, r.x1, pos_y + box_height)
+                                else:  # center
+                                    rect_html = fitz.Rect(r.x0, pos_y, r.x1, pos_y + box_height)
 
-                            # Delete the interactive form widget so the placeholder is permanently erased
-                            page.delete_widget(w)
+                                # Delete the interactive form widget so the placeholder is permanently erased
+                                page.delete_widget(w)
 
-                            if replacement:
-                                try:
-                                    page.insert_htmlbox(rect_html, html_text)
-                                except Exception:
-                                    pass
+                                if replacement:
+                                    try:
+                                        if custom_font_file:
+                                            page.insert_htmlbox(rect_html, html_text, archive=fitz.Archive(font_tmp_dir))
+                                        else:
+                                            page.insert_htmlbox(rect_html, html_text)
+                                    except Exception:
+                                        pass
 
-                            fitz_modified = True
-                except Exception:
-                    pass
+                                fitz_modified = True
+                    except Exception:
+                        pass
 
-                text = page.get_text()
-                matches = list(TEMPLATE_PATTERN.finditer(text))
-                if not matches:
-                    continue
+                    text = page.get_text()
+                    matches = list(TEMPLATE_PATTERN.finditer(text))
+                    if not matches:
+                        continue
 
-                # Collect all replacements for this page first
-                page_replacements = []
-                for match in matches:
-                    full_match = match.group(0)
-                    raw_name = match.group(1)
-                    var_name = (raw_name or "").replace("\xa0", " ").strip().strip(BIDI_BOM_CHARS).strip()
-                    col_name = var_name.lower()
-                    val = str(row_data_lower.get(col_name, ""))
-                    font_info = _find_placeholder_font_info(page, full_match, var_name)
-                    rects = _find_placeholder_rects(page, full_match, var_name)
+                    # Collect all replacements for this page first
+                    page_replacements = []
+                    for match in matches:
+                        full_match = match.group(0)
+                        raw_name = match.group(1)
+                        var_name = (raw_name or "").replace("\xa0", " ").strip().strip(BIDI_BOM_CHARS).strip()
+                        col_name = var_name.lower()
+                        val = str(row_data_lower.get(col_name, ""))
+                        font_info = _find_placeholder_font_info(page, full_match, var_name)
+                        rects = _find_placeholder_rects(page, full_match, var_name)
 
-                    if rects:
-                        page_replacements.append({
-                            "full_match": full_match,
-                            "var_name": var_name,
-                            "col_name": col_name,
-                            "val": val,
-                            "font_info": font_info,
-                            "rects": rects,
-                        })
+                        if rects:
+                            page_replacements.append({
+                                "full_match": full_match,
+                                "var_name": var_name,
+                                "col_name": col_name,
+                                "val": val,
+                                "font_info": font_info,
+                                "rects": rects,
+                            })
 
-                if not page_replacements:
-                    continue
+                    if not page_replacements:
+                        continue
 
-                # Add all redaction annotations for this page (redacting all spans of the placeholder)
-                for item in page_replacements:
-                    for r in item["rects"]:
-                        page.add_redact_annot(r, fill=None)
-
-                # Apply redactions ONCE per page
-                page.apply_redactions()
-
-                # Insert replacement texts (once per line cluster to prevent multi-span duplication)
-                for item in page_replacements:
-                    val = item["val"]
-                    rects = item["rects"]
-                    font_info = item["font_info"]
-
-                    if not val:
-                        continue  # Blank replacement was already redacted
-
-                    arabic = is_rtl(val)
-                    style_data = _resolve_replacement_style(val, font_info, align_mode=align_mode, is_arabic=arabic)
-                    html_text = style_data["style"] + f"<div>{val}</div>"
-                    css_align = style_data["css_align"]
-                    font_size = style_data["font_size"]
-
-                    # Cluster rects by line so multi-fragment placeholders receive only 1 insertion
-                    clusters = _cluster_rects_by_line(rects)
-                    for cluster in clusters:
-                        min_x = min(r.x0 for r in cluster)
-                        max_x = max(r.x1 for r in cluster)
-                        min_y = min(r.y0 for r in cluster)
-                        pos_y = min_y - (font_size * 0.15)
-                        box_height = font_size * 3
-
-                        if css_align == "right":
-                            left_bound = max(0.0, max_x - max(page.rect.width * 0.75, 500.0))
-                            rect_html = fitz.Rect(left_bound, pos_y, max_x, pos_y + box_height)
-                        elif css_align == "left":
-                            rect_html = fitz.Rect(min_x, pos_y, page.rect.width, pos_y + box_height)
-                        else:  # center
-                            center_x = (min_x + max_x) / 2
-                            box_width = max(page.rect.width, 800)
-                            pos_x = center_x - (box_width / 2)
-                            rect_html = fitz.Rect(pos_x, pos_y, pos_x + box_width, pos_y + box_height)
-
+                    if fitz_modified:
                         try:
-                            page.insert_htmlbox(rect_html, html_text)
+                            page_text_dict = page.get_text("dict")
                         except Exception:
-                            print("Error in htmlbox insertion")
                             pass
 
-                fitz_modified = True
+                    # Add all redaction annotations for this page (redacting all spans of the placeholder)
+                    for item in page_replacements:
+                        for r in item["rects"]:
+                            page.add_redact_annot(r, fill=None)
+
+                    # Apply redactions ONCE per page
+                    page.apply_redactions()
+
+                    # Insert replacement texts (once per line cluster to prevent multi-span duplication)
+                    for item in page_replacements:
+                        val = item["val"]
+                        rects = item["rects"]
+                        font_info = item["font_info"]
+
+                        if not val:
+                            continue  # Blank replacement was already redacted
+
+                        arabic = is_rtl(val)
+                        custom_font_file = _stage_preserved_font(font_info, val)
+                        style_data = _resolve_replacement_style(
+                            val,
+                            font_info,
+                            align_mode=align_mode,
+                            is_arabic=arabic,
+                            custom_font_filename=custom_font_file,
+                        )
+                        html_text = style_data["style"] + f"<div>{val}</div>"
+                        css_align = style_data["css_align"]
+                        font_size = style_data["font_size"]
+
+                        # Cluster rects by line so multi-fragment placeholders receive only 1 insertion
+                        clusters = _cluster_rects_by_line(rects)
+                        for cluster in clusters:
+                            min_x = min(r.x0 for r in cluster)
+                            max_x = max(r.x1 for r in cluster)
+                            min_y = min(r.y0 for r in cluster)
+                            max_y = max(r.y1 for r in cluster)
+                            cluster_rect = fitz.Rect(min_x, min_y, max_x, max_y)
+                            target_baseline_y = _find_baseline_for_rect(
+                                page_text_dict,
+                                cluster_rect,
+                                preferred_text=item["var_name"],
+                            )
+                            if target_baseline_y is not None:
+                                pos_y = max(0.0, target_baseline_y - _htmlbox_baseline_offset(font_size))
+                            else:
+                                pos_y = max(0.0, min_y)
+                            box_height = max(font_size * 3, (max_y - min_y) * 2)
+
+                            if css_align == "right":
+                                left_bound = max(0.0, max_x - max(page.rect.width * 0.75, 500.0))
+                                rect_html = fitz.Rect(left_bound, pos_y, max_x, pos_y + box_height)
+                            elif css_align == "left":
+                                rect_html = fitz.Rect(min_x, pos_y, page.rect.width, pos_y + box_height)
+                            else:  # center
+                                center_x = (min_x + max_x) / 2
+                                box_width = max(page.rect.width, 800)
+                                pos_x = center_x - (box_width / 2)
+                                rect_html = fitz.Rect(pos_x, pos_y, pos_x + box_width, pos_y + box_height)
+
+                            try:
+                                if custom_font_file:
+                                    page.insert_htmlbox(rect_html, html_text, archive=fitz.Archive(font_tmp_dir))
+                                else:
+                                    page.insert_htmlbox(rect_html, html_text)
+                            except Exception:
+                                print("Error in htmlbox insertion")
+                                pass
+
+                    fitz_modified = True
 
             if fitz_modified:
                 save_kwargs = {
