@@ -177,6 +177,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         GOWA_EXECUTABLE=os.environ.get("GOWA_EXECUTABLE", "/gowa/gowa.exe").strip(),
         GOWA_PORT=int(os.environ.get("GOWA_PORT", "5000")),
         MANAGE_GOWA=os.environ.get("MANAGE_GOWA", "false").lower() in ("true", "1", "yes"),
+        BULK_API_CORS_ORIGINS=os.environ.get("BULK_API_CORS_ORIGINS", "*").strip(),
     )
     if test_config:
         app.config.update(test_config)

@@ -116,7 +116,7 @@
         {{ render_setting('font_paths') }}
 
         {% for s in settings %}
-          {% if s.key not in ['app_base_url', 'jira_base_url', 'project_team_roles', 'task_highlight_types', 'task_edit_permission', 'font_paths', 'sendgrid_from_email', 'email_status_report_days', 'email_due_reminder_days', 'email_stale_task_nudge_days', 'email_overdue_alert_days', 'email_upcoming_meeting_hours', 'test_email_account', 'gowa_mcp_base_url', 'test_whatsapp_number', 'test_sms_number', 'azure_skip_tls_verify', 'vision_id_mapping', 'chat_chunk_chars', 'chat_max_chunks', 'upload_file_folder', 'upload_file_base_url', 'video_upload_max_duration_seconds', 'whatsapp_throttle_base_delay', 'whatsapp_throttle_jitter', 'whatsapp_batch_size', 'whatsapp_batch_delay', 'media_wall_folder', 'media_wall_base_url', 'media_wall_slide_duration'] %}
+          {% if s.key not in ['app_base_url', 'jira_base_url', 'project_team_roles', 'task_highlight_types', 'task_edit_permission', 'bulk_api_cors_origins', 'font_paths', 'sendgrid_from_email', 'email_status_report_days', 'email_due_reminder_days', 'email_stale_task_nudge_days', 'email_overdue_alert_days', 'email_upcoming_meeting_hours', 'test_email_account', 'gowa_mcp_base_url', 'test_whatsapp_number', 'test_sms_number', 'azure_skip_tls_verify', 'vision_id_mapping', 'chat_chunk_chars', 'chat_max_chunks', 'upload_file_folder', 'upload_file_base_url', 'video_upload_max_duration_seconds', 'whatsapp_throttle_base_delay', 'whatsapp_throttle_jitter', 'whatsapp_batch_size', 'whatsapp_batch_delay', 'media_wall_folder', 'media_wall_base_url', 'media_wall_slide_duration'] %}
             {{ render_setting(s.key) }}
           {% endif %}
         {% endfor %}

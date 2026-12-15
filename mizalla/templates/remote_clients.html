@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% from "macros.html" import breadcrumb, admin_nav %}
+
+{% block title %}Remote Clients · Administration{% endblock %}
+
+{% block content %}
+{{ breadcrumb([("Mizalla", url_for('main.project_list')), ("Admin", url_for('admin.member_list')), ("Remote Clients", None)]) }}
+
+{{ admin_nav('remote_clients') }}
+
+<div class="card" style="margin-bottom: 1.5rem;">
+  <h2 style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0;">
+    <i data-lucide="globe" class="icon-green"></i> CORS Allowed Origins
+  </h2>
+  <p style="font-size: 0.9rem; color: #475569; margin: 0 0 1rem;">
+    Configure which external web origins may call the Bulk Services API (<code>/apps/mizalla/api/v1/bulk/*</code>).
+    Enter comma-separated origins (e.g., <code>https://app1.example.com, http://localhost:5173</code>) or <code>*</code> to allow all origins.
+  </p>
+
+  <form method="post" action="{{ url_for('admin.remote_clients_save_cors') }}" class="form-stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="bulk_api_cors_origins" style="font-weight: 600;">
+      Allowed Origins (comma-separated)
+    </label>
+    <textarea
+      id="bulk_api_cors_origins"
+      name="bulk_api_cors_origins"
+      rows="4"
+      class="form-control"
+      style="width: 100%; font-family: monospace;"
+      placeholder="https://app1.example.com, http://localhost:5173"
+    >{{ cors_origins }}</textarea>
+    <p class="setting-hint" style="margin: 0.25rem 0 0;">
+      If left blank, falls back to <code>BULK_API_CORS_ORIGINS</code> in <code>.env</code> (currently <code>{{ env_cors_origins }}</code>). Takes effect immediately.
+    </p>
+    <div style="margin-top: 1rem;">
+      <button type="submit" class="button button-primary">Save CORS Origins</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2 style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0;">
+    <i data-lucide="key-round" class="icon-green"></i> API Keys
+  </h2>
+  <p style="font-size: 0.9rem; color: #475569; margin: 0 0 1rem;">
+    Generate, view, copy, or revoke Bearer API keys for member accounts. API callers inherit the member's granted Bulk Service permissions.
+  </p>
+
+  <div style="overflow-x: auto;">
+    <table class="data-table" style="width: 100%; border-collapse: collapse;">
+      <thead>
+        <tr>
+          <th style="text-align: left; padding: 0.65rem 0.5rem; border-bottom: 1px solid var(--line);">Member</th>
+          <th style="text-align: left; padding: 0.65rem 0.5rem; border-bottom: 1px solid var(--line);">API Key</th>
+          <th style="text-align: right; padding: 0.65rem 0.5rem; border-bottom: 1px solid var(--line);">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for member in members %}
+        {% set feats = member_features.get(member.id, []) %}
+        <tr>
+          <td style="padding: 0.7rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: middle;">
+            <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+              <strong>{{ member.name }}</strong>
+              {% if member.is_admin %}
+                <span class="admin-tag">Admin</span>
+              {% else %}
+                {% if 'bulk_email' in feats %}<span class="service-tag">Emailer</span>{% endif %}
+                {% if 'bulk_sms' in feats %}<span class="service-tag">SMS</span>{% endif %}
+                {% if 'bulk_whatsapp' in feats %}<span class="service-tag">Messenger</span>{% endif %}
+              {% endif %}
+            </div>
+            <small class="muted">{{ member.email }}</small>
+          </td>
+          <td style="padding: 0.7rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: middle; min-width: 280px;">
+            {% if member.api_key %}
+              <div style="display: flex; align-items: center; gap: 0.45rem;">
+                <div class="password-input-wrapper" style="flex: 1; min-width: 210px;">
+                  <input type="password" readonly value="{{ member.api_key }}" id="api-key-{{ member.id }}" style="font-family: monospace; font-size: 0.82rem;">
+                  <button type="button" class="password-toggle-btn" aria-label="Show API key" tabindex="-1">
+                    <i data-lucide="eye" class="icon-green"></i>
+                  </button>
+                </div>
+                <button type="button" class="button button-quiet button-small" onclick="copyApiKey('api-key-{{ member.id }}', this)" style="display: inline-flex; align-items: center; gap: 0.25rem;">
+                  <i data-lucide="copy" class="icon-green"></i> Copy
+                </button>
+              </div>
+            {% else %}
+              <span class="muted" style="font-size: 0.85rem;">No API key</span>
+            {% endif %}
+          </td>
+          <td style="padding: 0.7rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: middle; text-align: right; white-space: nowrap;">
+            <form method="post" action="{{ url_for('admin.remote_clients_generate_key', member_id=member.id) }}" style="display: inline; margin: 0;" {% if member.api_key %}onsubmit="return confirm('Regenerate API key for {{ member.name }}? The existing key will stop working immediately.');"{% endif %}>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button type="submit" class="button button-quiet button-small">
+                {% if member.api_key %}Regenerate{% else %}Generate Key{% endif %}
+              </button>
+            </form>
+            {% if member.api_key %}
+              <form method="post" action="{{ url_for('admin.remote_clients_revoke_key', member_id=member.id) }}" style="display: inline; margin: 0 0 0 0.35rem;" onsubmit="return confirm('Revoke API key for {{ member.name }}?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="button button-quiet button-small" style="color: #b91c1c;">Revoke</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+function copyApiKey(inputId, btn) {
+  var input = document.getElementById(inputId);
+  if (!input) return;
+  navigator.clipboard.writeText(input.value).then(function() {
+    var orig = btn.innerHTML;
+    btn.textContent = "Copied!";
+    setTimeout(function() {
+      btn.innerHTML = orig;
+      if (window.lucide) lucide.createIcons();
+    }, 1500);
+  });
+}
+document.addEventListener('DOMContentLoaded', function() {
+  if (window.lucide) lucide.createIcons();
+});
+</script>
+{% endblock %}

@@ -31,6 +31,10 @@ DEFAULT_APP_SETTINGS = {
     "whatsapp_batch_delay": ("120", "Pause in seconds between batches of WhatsApp messages"),
     "test_sms_number": ("", "Mobile number for testing bulk SMS campaigns before sending"),
     "task_edit_permission": ("team", "Who can edit/add/re-order tasks and steps: 'team' (all project team members) or 'pm' (Project Manager only)"),
+    "bulk_api_cors_origins": (
+        "*",
+        "Comma-separated list of allowed CORS origins for Bulk Services API (e.g. https://app1.example.com, http://localhost:5173) or * to allow all origins.",
+    ),
     # ── Azure AI services ──
     # Only behaviour belongs in this table. Credentials are read from the
     # environment by azure_ai.credential() and are deliberately absent here, so

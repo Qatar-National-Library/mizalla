@@ -507,3 +507,8 @@ def update_step(step_id):
     _record_api_change(step.task.project, "UPDATE", "Task step", f"Updated step '{step.header}' via API", step.id)
     db.session.commit()
     return jsonify({"id": step.id, "header": step.header, "percentage_complete": step.percentage_complete})
+
+
+from .bulk_api import register_bulk_api_routes  # noqa: E402
+
+register_bulk_api_routes(bp, api_auth_required)

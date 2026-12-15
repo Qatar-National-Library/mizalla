@@ -1573,3 +1573,65 @@ def analytics_property_delete(prop_id: int):
 
 
 
+
+
+@bp.route("/remote-clients", methods=["GET"])
+@admin_required
+def remote_clients():
+    """Admin UI for configuring Bulk API CORS origins and managing member API keys."""
+    from flask import current_app
+    from .settings import get_setting
+
+    cors_origins = get_setting("bulk_api_cors_origins") or ""
+    env_cors_origins = current_app.config.get("BULK_API_CORS_ORIGINS", "*")
+    members = Member.query.order_by(Member.name.asc()).all()
+    member_features: dict[int, list[str]] = {}
+    for member_id, feature_key in db.session.execute(
+        db.select(AppFeatureAccess.member_id, AppFeatureAccess.feature_key).order_by(AppFeatureAccess.feature_key)
+    ):
+        member_features.setdefault(member_id, []).append(feature_key)
+
+    return render_template(
+        "remote_clients.html",
+        cors_origins=cors_origins,
+        env_cors_origins=env_cors_origins,
+        members=members,
+        member_features=member_features,
+    )
+
+
+@bp.post("/remote-clients/cors")
+@admin_required
+def remote_clients_save_cors():
+    """Save comma-separated CORS allowed origins for Bulk Services API."""
+    from .settings import set_setting
+
+    raw_origins = request.form.get("bulk_api_cors_origins", "").strip()
+    entries = [o.strip().rstrip("/") for o in raw_origins.replace("\n", ",").split(",") if o.strip()]
+    normalized = ", ".join(entries)
+    set_setting("bulk_api_cors_origins", normalized)
+    flash("CORS allowed origins updated.", "success")
+    return redirect(url_for("admin.remote_clients"))
+
+
+@bp.post("/remote-clients/api-keys/<int:member_id>/generate")
+@admin_required
+def remote_clients_generate_key(member_id: int):
+    """Generate or regenerate an API key for a member."""
+    member = db.get_or_404(Member, member_id)
+    had_key = bool(member.api_key)
+    member.generate_api_key()
+    db.session.commit()
+    flash(f"API key {'regenerated' if had_key else 'generated'} for {member.name}.", "success")
+    return redirect(url_for("admin.remote_clients"))
+
+
+@bp.post("/remote-clients/api-keys/<int:member_id>/revoke")
+@admin_required
+def remote_clients_revoke_key(member_id: int):
+    """Revoke a member's API key."""
+    member = db.get_or_404(Member, member_id)
+    member.api_key = None
+    db.session.commit()
+    flash(f"API key revoked for {member.name}.", "success")
+    return redirect(url_for("admin.remote_clients"))
